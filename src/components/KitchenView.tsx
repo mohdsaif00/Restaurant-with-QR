@@ -1,0 +1,338 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Bell, LogOut, Volume2, VolumeX } from 'lucide-react';
+import { apiFetch, setSession } from '../lib/api.ts';
+import { getSocket } from '../lib/socket.ts';
+import { playKitchenChime } from '../lib/sound.ts';
+import {
+  KitchenStation,
+  OrderStatus,
+  UserRole,
+  type AuthSession,
+  type Order,
+  type Restaurant,
+} from '../types/restaurant.ts';
+import { formatTimeAgo } from './shared/StatusLabels.tsx';
+
+interface KitchenViewProps {
+  session: AuthSession;
+  onNavigate: (path: string) => void;
+}
+
+const COLUMNS: Array<{
+  status: OrderStatus;
+  title: string;
+  actionLabel?: string;
+  nextStatus?: OrderStatus;
+  accent: string;
+}> = [
+  {
+    status: OrderStatus.PENDING,
+    title: 'New orders',
+    actionLabel: 'Accept order',
+    nextStatus: OrderStatus.ACCEPTED,
+    accent: 'bg-amber-500',
+  },
+  {
+    status: OrderStatus.ACCEPTED,
+    title: 'Accepted',
+    actionLabel: 'Start preparing',
+    nextStatus: OrderStatus.PREPARING,
+    accent: 'bg-blue-500',
+  },
+  {
+    status: OrderStatus.PREPARING,
+    title: 'Preparing',
+    actionLabel: 'Mark ready',
+    nextStatus: OrderStatus.READY,
+    accent: 'bg-orange-500',
+  },
+  {
+    status: OrderStatus.READY,
+    title: 'Ready',
+    actionLabel: 'Mark completed',
+    nextStatus: OrderStatus.COMPLETED,
+    accent: 'bg-emerald-500',
+  },
+];
+
+const STATIONS: Array<'ALL' | KitchenStation> = [
+  'ALL',
+  KitchenStation.TANDOOR,
+  KitchenStation.MAIN,
+  KitchenStation.CHINESE,
+  KitchenStation.PIZZA,
+  KitchenStation.BEVERAGE,
+  KitchenStation.DESSERT,
+];
+
+export function KitchenView({ session, onNavigate }: KitchenViewProps) {
+  const [restaurant, setRestaurant] = useState<Restaurant | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [stationFilter, setStationFilter] = useState<'ALL' | KitchenStation>('ALL');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [connected, setConnected] = useState(false);
+  const [alertBanner, setAlertBanner] = useState('');
+  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+
+  const loadOrders = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ restaurant: Restaurant; orders: Order[] }>('/api/ops/bootstrap');
+      setRestaurant(res.restaurant);
+      setOrders(res.orders);
+    } catch {
+      // handled gracefully on next poll
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOrders();
+  }, [loadOrders]);
+
+  useEffect(() => {
+    const slug = session.user.restaurantSlug;
+    const socket = getSocket();
+
+    const handleConnect = () => {
+      setConnected(true);
+      socket.emit('join:kitchen', slug);
+    };
+    const handleDisconnect = () => setConnected(false);
+
+    if (socket.connected) handleConnect();
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
+
+    const onOrderCreated = (order: Order) => {
+      setOrders((prev) => {
+        if (prev.some((o) => o.id === order.id)) return prev;
+        if (soundEnabled) playKitchenChime();
+        setAlertBanner(`New ${order.source} order ${order.orderNumber} — Table ${order.tableNumber}`);
+        window.setTimeout(() => setAlertBanner(''), 5000);
+        return [order, ...prev];
+      });
+    };
+
+    const onOrderStatus = (order: Order) => {
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? order : o)));
+    };
+
+    socket.on('order:created', onOrderCreated);
+    socket.on('order:status_changed', onOrderStatus);
+
+    // Polling fallback if WebSocket drops
+    const poll = window.setInterval(() => {
+      if (!socket.connected) void loadOrders();
+    }, 8_000);
+
+    return () => {
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
+      socket.off('order:created', onOrderCreated);
+      socket.off('order:status_changed', onOrderStatus);
+      window.clearInterval(poll);
+    };
+  }, [session.user.restaurantSlug, soundEnabled, loadOrders]);
+
+  const advanceOrder = async (orderId: string, nextStatus: OrderStatus) => {
+    setBusyOrderId(orderId);
+    try {
+      const res = await apiFetch<{ order: Order }>(`/api/ops/orders/${orderId}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+    } catch (err) {
+      setAlertBanner(err instanceof Error ? err.message : 'Status update failed.');
+      window.setTimeout(() => setAlertBanner(''), 4000);
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const filteredOrders = useMemo(() => {
+    return orders.filter((o) => {
+      if (stationFilter === 'ALL') return true;
+      return o.items.some((item) => item.station === stationFilter);
+    });
+  }, [orders, stationFilter]);
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    setSession(null);
+    onNavigate('/login');
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
+      <header className="border-b border-zinc-800 bg-zinc-900/95 sticky top-0 z-30">
+        <div className="px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h1 className="font-display text-lg font-bold tracking-tight truncate">
+              Kitchen Display · {restaurant?.name || 'Spice Garden'}
+            </h1>
+            <p className="text-xs text-zinc-400 flex items-center gap-2">
+              <span
+                className={`inline-block w-2 h-2 rounded-full ${
+                  connected ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              <span>{connected ? 'Live sync connected' : 'Reconnecting (polling fallback)'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{session.user.name}</span>
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((v) => !v)}
+              className="h-10 px-3.5 rounded-lg border border-zinc-700 text-xs font-medium inline-flex items-center gap-2 hover:bg-zinc-800"
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4 text-orange-400" /> : <VolumeX className="w-4 h-4 text-zinc-500" />}
+              <span className="hidden sm:inline">{soundEnabled ? 'Sound on' : 'Muted'}</span>
+            </button>
+            {(session.user.role === UserRole.RESTAURANT_ADMIN ||
+              session.user.role === UserRole.SUPER_ADMIN) && (
+              <button
+                type="button"
+                onClick={() => onNavigate('/admin')}
+                className="h-10 px-3.5 rounded-lg border border-zinc-700 text-xs font-medium hover:bg-zinc-800"
+              >
+                Admin
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              aria-label="Sign out"
+              className="h-10 w-10 rounded-lg border border-zinc-700 flex items-center justify-center hover:bg-zinc-800"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Station Filter Tabs */}
+        <div className="px-4 sm:px-6 pb-3 flex items-center gap-2 overflow-x-auto no-scrollbar">
+          {STATIONS.map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setStationFilter(st)}
+              className={`h-9 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                stationFilter === st
+                  ? 'bg-orange-600 text-white'
+                  : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+              }`}
+            >
+              {st === 'ALL' ? 'All stations' : st.charAt(0) + st.slice(1).toLowerCase()}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {alertBanner && (
+        <div className="bg-orange-600 text-white px-6 py-2.5 text-sm font-semibold flex items-center gap-2">
+          <Bell className="w-4 h-4" />
+          <span>{alertBanner}</span>
+        </div>
+      )}
+
+      {/* 4-Column KDS Board */}
+      <main className="flex-1 p-4 sm:p-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 items-start">
+        {COLUMNS.map((col) => {
+          const colOrders = filteredOrders
+            .filter((o) => o.status === col.status)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+          return (
+            <section
+              key={col.status}
+              className="bg-zinc-900 border border-zinc-800 rounded-2xl flex flex-col max-h-[calc(100vh-190px)]"
+            >
+              <div className="px-4 py-3.5 border-b border-zinc-800 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <span className={`w-2.5 h-2.5 rounded-sm ${col.accent}`} />
+                  <h2 className="font-display text-sm font-bold text-zinc-100">{col.title}</h2>
+                </div>
+                <span className="font-mono text-xs text-zinc-400 tabular-nums">
+                  {colOrders.length}
+                </span>
+              </div>
+
+              <div className="p-3 space-y-3 overflow-y-auto">
+                {colOrders.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-zinc-500">No tickets</p>
+                ) : (
+                  colOrders.map((order) => (
+                    <article
+                      key={order.id}
+                      className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-base font-bold text-white tabular-nums">
+                              {order.orderNumber}
+                            </span>
+                            <span className="text-[11px] font-medium text-zinc-400">
+                              {order.source}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
+                            Table {order.tableNumber} ({order.tableLabel}) · {formatTimeAgo(order.createdAt)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <ul className="space-y-2 border-y border-zinc-800/80 py-3">
+                        {order.items
+                          .filter((it) => stationFilter === 'ALL' || it.station === stationFilter)
+                          .map((line, i) => (
+                            <li key={i} className="text-sm">
+                              <div className="flex items-start gap-2">
+                                <span className="font-mono font-bold text-orange-400 tabular-nums shrink-0">
+                                  {line.quantity}×
+                                </span>
+                                <span className="text-zinc-100 font-medium">{line.name}</span>
+                              </div>
+                              {line.specialInstructions && (
+                                <p className="ml-6 mt-0.5 text-xs text-amber-300">
+                                  Note: {line.specialInstructions}
+                                </p>
+                              )}
+                            </li>
+                          ))}
+                      </ul>
+
+                      {order.specialInstructions && (
+                        <p className="text-xs text-amber-200 bg-amber-950/50 border border-amber-900/60 rounded-lg px-2.5 py-2">
+                          Order note: {order.specialInstructions}
+                        </p>
+                      )}
+
+                      {col.nextStatus && col.actionLabel && (
+                        <button
+                          type="button"
+                          disabled={busyOrderId === order.id}
+                          onClick={() => void advanceOrder(order.id, col.nextStatus!)}
+                          className="w-full h-11 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-bold hover:bg-orange-500 hover:text-white disabled:opacity-50 transition"
+                        >
+                          {busyOrderId === order.id ? 'Updating...' : col.actionLabel}
+                        </button>
+                      )}
+                    </article>
+                  ))
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </main>
+    </div>
+  );
+}

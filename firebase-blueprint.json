@@ -1,0 +1,187 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated user profile synchronized with Firebase Auth.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "RESTAURANT_ADMIN", "WAITER", "CHEF", "CUSTOMER"] },
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "Restaurant": {
+      "title": "Restaurant",
+      "description": "Tenant restaurant record with configuration and branding.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 160 },
+        "currency": { "type": "string", "maxLength": 10 },
+        "taxRate": { "type": "number" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "plan": { "type": "string", "enum": ["STARTER", "GROWTH", "ENTERPRISE"] },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "name", "location", "currency", "taxRate", "status", "ownerId", "createdAt"]
+    },
+    "MenuCategory": {
+      "title": "MenuCategory",
+      "description": "Menu category scoped to a restaurant.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["restaurantId", "name", "sortOrder", "active"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Food or beverage item on a restaurant menu.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "price": { "type": "number" },
+        "isVeg": { "type": "boolean" },
+        "isBestseller": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "prepMinutes": { "type": "number" },
+        "station": { "type": "string", "enum": ["TANDOOR", "MAIN", "CHINESE", "PIZZA", "BEVERAGE", "DESSERT"] },
+        "imageUrl": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["restaurantId", "categoryId", "name", "price", "isVeg", "available", "prepMinutes", "station"]
+    },
+    "DiningTable": {
+      "title": "DiningTable",
+      "description": "Dining table with revocable cryptographic QR token.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "number": { "type": "number" },
+        "label": { "type": "string", "maxLength": 40 },
+        "capacity": { "type": "number" },
+        "qrToken": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["AVAILABLE", "OCCUPIED", "BILL_REQUESTED"] },
+        "assignedWaiterId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["restaurantId", "number", "label", "capacity", "qrToken", "status"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Restaurant order record linked to a table and restaurant.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "tableId": { "type": "string", "maxLength": 128 },
+        "tableNumber": { "type": "number" },
+        "source": { "type": "string", "enum": ["QR", "WAITER"] },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED", "COMPLETED", "CANCELLED"] },
+        "paymentStatus": { "type": "string", "enum": ["UNPAID", "PAID", "REFUNDED"] },
+        "subtotal": { "type": "number" },
+        "tax": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "specialInstructions": { "type": "string", "maxLength": 400 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "orderNumber", "tableId", "tableNumber", "source", "status", "paymentStatus", "subtotal", "tax", "total", "createdAt", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment record separate from order records with idempotency key.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "method": { "type": "string", "enum": ["CASH", "UPI", "ONLINE", "RAZORPAY_TEST"] },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "CAPTURED", "FAILED"] },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "reference": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "orderId", "method", "amount", "status", "idempotencyKey", "createdAt"]
+    },
+    "Feedback": {
+      "title": "Feedback",
+      "description": "Customer dining feedback submitted after ordering.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "tableNumber": { "type": "number" },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "rating", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit log for sensitive admin and operational actions.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 120 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "actorId", "action", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private user account profiles with strict owner/admin PII isolation."
+    },
+    "/restaurants/{restaurantId}": {
+      "schema": { "$ref": "#/entities/Restaurant" },
+      "description": "Tenant restaurant metadata and settings."
+    },
+    "/restaurants/{restaurantId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/MenuCategory" },
+      "description": "Restaurant menu categories."
+    },
+    "/restaurants/{restaurantId}/menuItems/{itemId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Restaurant menu items."
+    },
+    "/restaurants/{restaurantId}/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/DiningTable" },
+      "description": "Restaurant dining tables and revocable QR tokens."
+    },
+    "/restaurants/{restaurantId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Orders scoped to a restaurant tenant."
+    },
+    "/restaurants/{restaurantId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Idempotent payment records scoped to a restaurant tenant."
+    },
+    "/restaurants/{restaurantId}/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/Feedback" },
+      "description": "Customer feedback records."
+    },
+    "/restaurants/{restaurantId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable operational audit logs."
+    }
+  }
+}
