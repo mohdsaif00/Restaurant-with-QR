@@ -5,7 +5,6 @@ import {
   ClipboardList,
   Minus,
   Plus,
-  QrCode,
   Receipt,
   Search,
   ShoppingBag,
@@ -15,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey } from '../lib/api.ts';
 import { getSocket } from '../lib/socket.ts';
+import { subscribeDemoEvents } from '../lib/staticDemoApi.ts';
 import { useOnlineStatus } from '../hooks/usePWA.ts';
 import {
   formatCurrency,
@@ -25,7 +25,6 @@ import {
   type PublicMenuPayload,
 } from '../types/restaurant.ts';
 import { FoodVisual } from './shared/FoodVisual.tsx';
-import { QrPreviewModal } from './shared/QrPreviewModal.tsx';
 import { formatTimeAgo, OrderStatusText, VegIndicator } from './shared/StatusLabels.tsx';
 
 interface CartLine {
@@ -76,7 +75,6 @@ export function CustomerMenuView({
   const [rating, setRating] = useState(5);
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackSent, setFeedbackSent] = useState(false);
-  const [showTableQr, setShowTableQr] = useState(false);
 
   const loadMenu = useCallback(async () => {
     try {
@@ -137,15 +135,26 @@ export function CustomerMenuView({
     socket.on('order:status_changed', onOrderStatus);
     socket.on('menu:updated', onMenuUpdated);
 
+    const unsubDemo = subscribeDemoEvents((ev) => {
+      if (ev.type === 'order:created') onOrderCreated(ev.payload);
+      if (ev.type === 'order:status_changed') onOrderStatus(ev.payload);
+    });
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'restaurant_os_static_demo_v1') void loadMenu();
+    };
+    window.addEventListener('storage', onStorage);
+
     const poll = window.setInterval(() => {
       if (!socket.connected) void loadMenu();
-    }, 10_000);
+    }, 5_000);
 
     return () => {
       socket.off('connect', join);
       socket.off('order:created', onOrderCreated);
       socket.off('order:status_changed', onOrderStatus);
       socket.off('menu:updated', onMenuUpdated);
+      unsubDemo();
+      window.removeEventListener('storage', onStorage);
       window.clearInterval(poll);
     };
   }, [restaurantSlug, tableToken, loadMenu]);
@@ -345,15 +354,6 @@ export function CustomerMenuView({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowTableQr(true)}
-              aria-label="Show table QR code"
-              title="Show table QR code"
-              className="min-h-[38px] min-w-[38px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center justify-center text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-            >
-              <QrCode className="w-4 h-4" />
-            </button>
             <div className="flex items-center gap-1 bg-zinc-200/70 dark:bg-zinc-900 p-1 rounded-lg shrink-0">
             <button
               type="button"
@@ -697,26 +697,30 @@ export function CustomerMenuView({
         )}
       </main>
 
-      {/* Compact Sticky Cart Bar */}
+      {/* Compact Sticky Order Bar: One-tap Submit straight to kitchen */}
       {cartCount > 0 && !cartOpen && (
         <div className="fixed bottom-4 inset-x-4 max-w-2xl mx-auto z-40">
-          <button
-            type="button"
-            onClick={() => setCartOpen(true)}
-            className="w-full h-14 px-5 rounded-2xl bg-zinc-900 dark:bg-orange-600 text-white shadow-xl flex items-center justify-between transition hover:opacity-95"
-          >
-            <div className="flex items-center gap-3 tabular-nums">
-              <ShoppingBag className="w-4 h-4" />
-              <span className="text-sm font-semibold">
-                {cartCount} {cartCount === 1 ? 'item' : 'items'}
+          <div className="w-full p-2 pl-4 rounded-2xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 shadow-xl flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setCartOpen(true)}
+              className="flex items-center gap-2.5 text-left min-w-0 flex-1 py-1.5"
+            >
+              <ShoppingBag className="w-4 h-4 shrink-0" />
+              <span className="text-sm font-semibold tabular-nums truncate">
+                {cartCount} {cartCount === 1 ? 'item' : 'items'} · {formatCurrency(cartTotal, symbol)}
               </span>
-              <span className="opacity-50">·</span>
-              <span className="font-mono text-sm font-semibold">
-                {formatCurrency(cartTotal, symbol)}
-              </span>
-            </div>
-            <span className="text-sm font-semibold">View cart</span>
-          </button>
+              <span className="hidden sm:inline text-xs opacity-70">Review</span>
+            </button>
+            <button
+              type="button"
+              disabled={submitting || !isOnline}
+              onClick={() => void handlePlaceOrder()}
+              className="h-11 px-5 rounded-xl bg-orange-600 text-white text-sm font-semibold hover:bg-orange-700 disabled:opacity-50 transition whitespace-nowrap shrink-0"
+            >
+              {submitting ? 'Sending...' : 'Submit order'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -906,16 +910,6 @@ export function CustomerMenuView({
             )}
           </div>
         </div>
-      )}
-
-      {showTableQr && (
-        <QrPreviewModal
-          title={`${data.table.label} QR Code`}
-          subtitle={`${data.restaurant.name} · Table ${data.table.number} · Scan to open menu`}
-          url={`${window.location.origin}/menu/${restaurantSlug}/${tableToken}`}
-          fileName={`${restaurantSlug}-table-${data.table.number}-qr.png`}
-          onClose={() => setShowTableQr(false)}
-        />
       )}
     </div>
   );

@@ -95,13 +95,26 @@ export default function App() {
   const toggleTheme = useCallback(() => setIsDark((v) => !v), []);
 
   const renderRoute = () => {
-    // Public QR Menu route: /menu/:slug/:tableToken
+    // Public QR Menu route: /menu/:slug/:tableToken or /?menu=:slug&table=:tableToken
     const menuMatch = pathname.match(/^\/menu\/([a-z0-9-]+)\/([a-zA-Z0-9_-]+)\/?$/);
     if (menuMatch) {
       return (
         <CustomerMenuView
           restaurantSlug={menuMatch[1]}
           tableToken={menuMatch[2]}
+          onNavigate={navigate}
+        />
+      );
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const qMenu = params.get('menu');
+    const qTable = params.get('table');
+    if (qMenu && qTable && /^[a-z0-9-]+$/.test(qMenu) && /^[a-zA-Z0-9_-]+$/.test(qTable)) {
+      return (
+        <CustomerMenuView
+          restaurantSlug={qMenu}
+          tableToken={qTable}
           onNavigate={navigate}
         />
       );

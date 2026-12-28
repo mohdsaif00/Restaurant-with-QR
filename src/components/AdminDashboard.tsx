@@ -6,11 +6,11 @@ import {
   CreditCard,
   FolderKanban,
   LayoutDashboard,
+  LayoutGrid,
   LogOut,
   Menu,
   Moon,
   Plus,
-  QrCode,
   Settings,
   Sun,
   Trash2,
@@ -444,7 +444,7 @@ export function AdminDashboard({
     { key: 'orders', label: 'Orders', icon: ClipboardList },
     { key: 'menu', label: 'Menu', icon: UtensilsCrossed },
     { key: 'categories', label: 'Categories', icon: FolderKanban },
-    { key: 'tables', label: 'Tables & QR', icon: QrCode },
+    { key: 'tables', label: 'Tables', icon: LayoutGrid },
     { key: 'staff', label: 'Staff', icon: Users },
     { key: 'customers', label: 'Customers', icon: Users },
     { key: 'payments', label: 'Payments', icon: CreditCard },
@@ -571,7 +571,7 @@ export function AdminDashboard({
             </button>
             <div className="min-w-0">
               <h1 className="font-display text-lg font-bold text-zinc-900 dark:text-zinc-100 capitalize truncate">
-                {section === 'tables' ? 'Tables & QR codes' : section}
+                {section === 'tables' ? 'Tables' : section}
               </h1>
               <p className="text-xs text-zinc-500 truncate">{data.restaurant.name} · {data.restaurant.location}</p>
             </div>

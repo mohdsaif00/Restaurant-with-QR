@@ -617,7 +617,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const baseUrl = `${req.protocol}://${req.get('host')}`;
-    const targetUrl = `${baseUrl}/menu/${restaurant.slug}/${table.qrToken}`;
+    const targetUrl = `${baseUrl}/?menu=${encodeURIComponent(restaurant.slug)}&table=${encodeURIComponent(table.qrToken)}`;
     const dataUrl = await QRCode.toDataURL(targetUrl, {
       width: 360,
       margin: 2,

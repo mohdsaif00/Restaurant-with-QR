@@ -1,8 +1,9 @@
 {
   "rewrites": [
-    {
-      "source": "/((?!api/|assets/|src/assets/|pwa-|icon\\.svg|apple-touch-icon\\.png|manifest\\.webmanifest|sw\\.js|workbox-).*)",
-      "destination": "/index.html"
-    }
+    { "source": "/menu/(.*)", "destination": "/index.html" },
+    { "source": "/admin(.*)", "destination": "/index.html" },
+    { "source": "/waiter(.*)", "destination": "/index.html" },
+    { "source": "/kitchen(.*)", "destination": "/index.html" },
+    { "source": "/login(.*)", "destination": "/index.html" }
   ]
 }

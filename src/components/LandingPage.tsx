@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, ChefHat, LayoutDashboard, QrCode, Smartphone } from 'lucide-react';
+import { ArrowRight, ChefHat, LayoutDashboard, Smartphone, UtensilsCrossed } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { PWAInstallButton } from './shared/PWAInstallButton.tsx';
-import { QrPreviewModal } from './shared/QrPreviewModal.tsx';
 import { TableStatusText } from './shared/StatusLabels.tsx';
 import type { TableStatus } from '../types/restaurant.ts';
 
@@ -25,7 +24,6 @@ const HERO_IMG = '/src/assets/images/hero_spice_garden_1798498503100.jpg';
 export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPageProps) {
   const [tables, setTables] = useState<TableSummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [qrTable, setQrTable] = useState<TableSummary | null>(null);
 
   useEffect(() => {
     apiFetch<{ tables: TableSummary[] }>('/api/public/restaurants/spice-garden/tables')
@@ -116,26 +114,8 @@ export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPagePr
                   onClick={() => onNavigate(`/menu/spice-garden/${firstToken}`)}
                   className="inline-flex items-center gap-2 px-5 py-3 rounded-lg bg-orange-600 text-white text-sm font-semibold hover:bg-orange-700 transition whitespace-nowrap shrink-0"
                 >
-                  Open customer QR menu
+                  Open customer menu
                   <ArrowRight className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setQrTable(
-                      tables[0] || {
-                        number: 1,
-                        label: 'Window 1',
-                        capacity: 2,
-                        status: 'AVAILABLE' as TableStatus,
-                        qrToken: firstToken,
-                      }
-                    )
-                  }
-                  className="inline-flex items-center gap-2 px-4 py-3 rounded-lg border border-zinc-300 dark:border-zinc-700 text-sm font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition whitespace-nowrap shrink-0"
-                >
-                  <QrCode className="w-4 h-4" />
-                  Scan QR code
                 </button>
               </div>
             </div>
@@ -184,8 +164,8 @@ export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPagePr
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {[
               {
-                icon: QrCode,
-                title: 'Customer QR Menu',
+                icon: UtensilsCrossed,
+                title: 'Customer Menu',
                 desc: 'Browse categories, customize spice notes, place orders, track status, and request bills.',
                 action: 'Launch Table 1',
                 path: `/menu/spice-garden/${firstToken}`,
@@ -255,7 +235,7 @@ export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPagePr
               onClick={() => onNavigate('/admin')}
               className="text-sm font-medium text-orange-600 dark:text-orange-400 hover:underline whitespace-nowrap shrink-0"
             >
-              Manage &amp; print QR codes
+              Manage tables
             </button>
           </div>
 
@@ -289,14 +269,6 @@ export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPagePr
                       <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                         {t.capacity} seats
                       </p>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQrTable(t)}
-                      className="w-full h-8 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-                    >
-                      <QrCode className="w-3.5 h-3.5" />
-                      Show QR
                     </button>
                   </div>
                 ))}
@@ -378,17 +350,6 @@ export function LandingPage({ onNavigate, isDark, onToggleTheme }: LandingPagePr
           </div>
         </div>
       </footer>
-
-      {qrTable && (
-        <QrPreviewModal
-          title={`${qrTable.label} QR Code`}
-          subtitle={`Spice Garden · Table ${qrTable.number} · Scan to open menu`}
-          url={`${window.location.origin}/menu/spice-garden/${qrTable.qrToken}`}
-          fileName={`spice-garden-table-${qrTable.number}-qr.png`}
-          onClose={() => setQrTable(null)}
-          onOpen={() => onNavigate(`/menu/spice-garden/${qrTable.qrToken}`)}
-        />
-      )}
     </div>
   );
 }

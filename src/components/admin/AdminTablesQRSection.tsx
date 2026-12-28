@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Download, ExternalLink, Printer, QrCode, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { ExternalLink, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import type { DiningTable, Restaurant } from '../../types/restaurant.ts';
 import { TableStatusText } from '../shared/StatusLabels.tsx';
@@ -24,12 +24,6 @@ export function AdminTablesQRSection({
   const [capacity, setCapacity] = useState('4');
   const [creating, setCreating] = useState(false);
 
-  const [qrModal, setQrModal] = useState<{
-    table: DiningTable;
-    url: string;
-    dataUrl: string;
-  } | null>(null);
-
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     setCreating(true);
@@ -53,33 +47,6 @@ export function AdminTablesQRSection({
     }
   };
 
-  const openQr = async (table: DiningTable) => {
-    try {
-      const res = await apiFetch<{ url: string; dataUrl: string; table: DiningTable }>(
-        `/api/admin/tables/${table.id}/qr`
-      );
-      setQrModal(res);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not load QR code.');
-    }
-  };
-
-  const handleRotate = async (tableId: string) => {
-    try {
-      await apiFetch(`/api/admin/tables/${tableId}/rotate-qr`, { method: 'POST' });
-      await onRefresh();
-      if (qrModal?.table.id === tableId) {
-        const res = await apiFetch<{ url: string; dataUrl: string; table: DiningTable }>(
-          `/api/admin/tables/${tableId}/qr`
-        );
-        setQrModal(res);
-      }
-      onToast('Previous QR revoked and new token issued.');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to rotate QR.');
-    }
-  };
-
   const handleResetSession = async (tableId: string) => {
     try {
       await apiFetch(`/api/admin/tables/${tableId}/reset-session`, { method: 'POST' });
@@ -88,14 +55,6 @@ export function AdminTablesQRSection({
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to reset session.');
     }
-  };
-
-  const downloadQr = () => {
-    if (!qrModal) return;
-    const a = document.createElement('a');
-    a.href = qrModal.dataUrl;
-    a.download = `${restaurant.slug}-table-${qrModal.table.number}-qr.png`;
-    a.click();
   };
 
   return (
@@ -176,93 +135,24 @@ export function AdminTablesQRSection({
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => void openQr(t)}
+                onClick={() => onNavigate(`/menu/${restaurant.slug}/${t.qrToken}`)}
                 className="h-9 px-3 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
-                <QrCode className="w-3.5 h-3.5" />
-                View QR
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate(`/menu/${restaurant.slug}/${t.qrToken}`)}
-                className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-              >
                 <ExternalLink className="w-3.5 h-3.5" />
-                Open
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRotate(t.id)}
-                className="h-8 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium inline-flex items-center justify-center gap-1 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900"
-              >
-                <RefreshCw className="w-3 h-3" />
-                Rotate QR
+                Open menu
               </button>
               <button
                 type="button"
                 onClick={() => void handleResetSession(t.id)}
-                className="h-8 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium inline-flex items-center justify-center gap-1 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900"
+                className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium inline-flex items-center justify-center gap-1.5 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
               >
-                <RotateCcw className="w-3 h-3" />
+                <RotateCcw className="w-3.5 h-3.5" />
                 Reset
               </button>
             </div>
           </div>
         ))}
       </div>
-
-      {/* QR Code Preview / Print Modal */}
-      {qrModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-sm bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 text-center">
-            <div className="flex items-center justify-between no-print">
-              <h3 className="font-display text-base font-bold">
-                {qrModal.table.label} QR Code
-              </h3>
-              <button type="button" onClick={() => setQrModal(null)} className="p-1.5">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 p-4 rounded-xl bg-white border border-zinc-200 inline-block">
-              <img
-                src={qrModal.dataUrl}
-                alt={`QR code for ${qrModal.table.label}`}
-                className="w-56 h-56 mx-auto"
-              />
-              <p className="mt-2 font-display text-sm font-bold text-zinc-900">
-                {restaurant.name}
-              </p>
-              <p className="text-xs text-zinc-600">
-                Table {qrModal.table.number} · Scan to order
-              </p>
-            </div>
-
-            <p className="mt-3 font-mono text-[11px] text-zinc-500 break-all no-print">
-              {qrModal.url}
-            </p>
-
-            <div className="mt-5 grid grid-cols-2 gap-2 no-print">
-              <button
-                type="button"
-                onClick={downloadQr}
-                className="h-10 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Download PNG
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="h-10 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                Print
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

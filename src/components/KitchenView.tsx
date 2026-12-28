@@ -3,6 +3,7 @@ import { Bell, LogOut, Volume2, VolumeX } from 'lucide-react';
 import { apiFetch, setSession } from '../lib/api.ts';
 import { getSocket } from '../lib/socket.ts';
 import { playKitchenChime } from '../lib/sound.ts';
+import { subscribeDemoEvents } from '../lib/staticDemoApi.ts';
 import {
   KitchenStation,
   OrderStatus,
@@ -119,16 +120,27 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
     socket.on('order:created', onOrderCreated);
     socket.on('order:status_changed', onOrderStatus);
 
+    const unsubDemo = subscribeDemoEvents((ev) => {
+      if (ev.type === 'order:created') onOrderCreated(ev.payload);
+      if (ev.type === 'order:status_changed') onOrderStatus(ev.payload);
+    });
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'restaurant_os_static_demo_v1') void loadOrders();
+    };
+    window.addEventListener('storage', onStorage);
+
     // Polling fallback if WebSocket drops
     const poll = window.setInterval(() => {
       if (!socket.connected) void loadOrders();
-    }, 8_000);
+    }, 5_000);
 
     return () => {
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
       socket.off('order:created', onOrderCreated);
       socket.off('order:status_changed', onOrderStatus);
+      unsubDemo();
+      window.removeEventListener('storage', onStorage);
       window.clearInterval(poll);
     };
   }, [session.user.restaurantSlug, soundEnabled, loadOrders]);

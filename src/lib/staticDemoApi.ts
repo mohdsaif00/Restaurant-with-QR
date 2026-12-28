@@ -25,6 +25,35 @@ import {
 } from '../types/restaurant.ts';
 
 const STORAGE_KEY = 'restaurant_os_static_demo_v1';
+const SYNC_CHANNEL = 'restaurant_os_live_sync';
+
+export type DemoSyncEvent =
+  | { type: 'order:created'; payload: Order }
+  | { type: 'order:status_changed'; payload: Order }
+  | { type: 'table:updated'; payload: DiningTable };
+
+function broadcastDemoEvent(event: DemoSyncEvent): void {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(SYNC_CHANNEL);
+      ch.postMessage(event);
+      ch.close();
+    }
+  } catch {
+    // ignore if BroadcastChannel is unavailable
+  }
+}
+
+export function subscribeDemoEvents(handler: (event: DemoSyncEvent) => void): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  const ch = new BroadcastChannel(SYNC_CHANNEL);
+  ch.onmessage = (e: MessageEvent<DemoSyncEvent>) => {
+    if (e.data && typeof e.data === 'object' && 'type' in e.data) {
+      handler(e.data);
+    }
+  };
+  return () => ch.close();
+}
 
 const IMG = {
   paneerTikka: '/src/assets/images/dish_paneer_tikka_1798498503431.jpg',
@@ -573,6 +602,8 @@ export async function handleStaticDemoRequest<T>(
     if (table.status === TableStatus.AVAILABLE) table.status = TableStatus.OCCUPIED;
     logAudit(db, rest.id, order.createdBy, order.source, 'Order Created', `${order.orderNumber} for ${table.label}`);
     saveDb(db);
+    broadcastDemoEvent({ type: 'order:created', payload: order });
+    broadcastDemoEvent({ type: 'table:updated', payload: table });
     return { order, duplicate: false } as T;
   }
 
@@ -633,6 +664,8 @@ export async function handleStaticDemoRequest<T>(
     order.history.push({ status: next, changedBy: actorName, at: nowIso });
     const table = db.tables.find((t) => t.id === order.tableId);
     saveDb(db);
+    broadcastDemoEvent({ type: 'order:status_changed', payload: order });
+    if (table) broadcastDemoEvent({ type: 'table:updated', payload: table });
     return { order, table } as T;
   }
 
@@ -673,7 +706,7 @@ export async function handleStaticDemoRequest<T>(
     const rest = db.restaurants.find((r) => r.id === restId) || db.restaurants[0];
     const table = db.tables.find((t) => t.id === qrMatch[1] && t.restaurantId === rest.id);
     if (!table) throw new Error('Table not found.');
-    const targetUrl = `${window.location.origin}/menu/${rest.slug}/${table.qrToken}`;
+    const targetUrl = `${window.location.origin}/?menu=${encodeURIComponent(rest.slug)}&table=${encodeURIComponent(table.qrToken)}`;
     const dataUrl = await QRCode.toDataURL(targetUrl, {
       width: 360,
       margin: 2,
