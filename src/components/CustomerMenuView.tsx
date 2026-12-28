@@ -5,6 +5,7 @@ import {
   ClipboardList,
   Minus,
   Plus,
+  QrCode,
   Receipt,
   Search,
   ShoppingBag,
@@ -24,6 +25,7 @@ import {
   type PublicMenuPayload,
 } from '../types/restaurant.ts';
 import { FoodVisual } from './shared/FoodVisual.tsx';
+import { QrPreviewModal } from './shared/QrPreviewModal.tsx';
 import { formatTimeAgo, OrderStatusText, VegIndicator } from './shared/StatusLabels.tsx';
 
 interface CartLine {
@@ -74,6 +76,7 @@ export function CustomerMenuView({
   const [rating, setRating] = useState(5);
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackSent, setFeedbackSent] = useState(false);
+  const [showTableQr, setShowTableQr] = useState(false);
 
   const loadMenu = useCallback(async () => {
     try {
@@ -341,7 +344,17 @@ export function CustomerMenuView({
             </div>
           </div>
 
-          <div className="flex items-center gap-1 bg-zinc-200/70 dark:bg-zinc-900 p-1 rounded-lg shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowTableQr(true)}
+              aria-label="Show table QR code"
+              title="Show table QR code"
+              className="min-h-[38px] min-w-[38px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center justify-center text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
+            >
+              <QrCode className="w-4 h-4" />
+            </button>
+            <div className="flex items-center gap-1 bg-zinc-200/70 dark:bg-zinc-900 p-1 rounded-lg shrink-0">
             <button
               type="button"
               onClick={() => setTab('menu')}
@@ -364,6 +377,7 @@ export function CustomerMenuView({
             >
               Orders ({data.activeOrders.length})
             </button>
+          </div>
           </div>
         </div>
       </header>
@@ -892,6 +906,16 @@ export function CustomerMenuView({
             )}
           </div>
         </div>
+      )}
+
+      {showTableQr && (
+        <QrPreviewModal
+          title={`${data.table.label} QR Code`}
+          subtitle={`${data.restaurant.name} · Table ${data.table.number} · Scan to open menu`}
+          url={`${window.location.origin}/menu/${restaurantSlug}/${tableToken}`}
+          fileName={`${restaurantSlug}-table-${data.table.number}-qr.png`}
+          onClose={() => setShowTableQr(false)}
+        />
       )}
     </div>
   );
