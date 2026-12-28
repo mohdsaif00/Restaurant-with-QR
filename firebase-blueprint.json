@@ -132,6 +132,30 @@
       },
       "required": ["restaurantId", "rating", "createdAt"]
     },
+    "LiveOrder": {
+      "title": "LiveOrder",
+      "description": "Zero-PII live order synced in real time across QR guests, Chef Display, Waiter, and Admin devices.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "tableId": { "type": "string", "maxLength": 128 },
+        "tableNumber": { "type": "number" },
+        "tableLabel": { "type": "string", "maxLength": 60 },
+        "source": { "type": "string", "enum": ["QR", "WAITER"] },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "tax": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED", "COMPLETED", "CANCELLED"] },
+        "paymentStatus": { "type": "string", "enum": ["UNPAID", "PAID", "REFUNDED"] },
+        "specialInstructions": { "type": "string", "maxLength": 400 },
+        "createdAtMs": { "type": "number" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["restaurantId", "orderNumber", "tableId", "tableNumber", "tableLabel", "source", "items", "subtotal", "tax", "discount", "total", "status", "paymentStatus", "createdAtMs", "updatedAtMs"]
+    },
     "AuditLog": {
       "title": "AuditLog",
       "description": "Immutable audit log for sensitive admin and operational actions.",
@@ -178,6 +202,10 @@
     "/restaurants/{restaurantId}/feedback/{feedbackId}": {
       "schema": { "$ref": "#/entities/Feedback" },
       "description": "Customer feedback records."
+    },
+    "/restaurants/{restaurantId}/liveOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/LiveOrder" },
+      "description": "Live zero-PII kitchen queue orders synced across customer phones, chef displays, and waiters."
     },
     "/restaurants/{restaurantId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

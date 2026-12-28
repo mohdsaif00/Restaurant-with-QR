@@ -1,9 +1,35 @@
 import type { AuthSession } from '../types/restaurant.ts';
 import { handleStaticDemoRequest } from './staticDemoApi.ts';
 
-// Session token lives strictly in memory (never written to localStorage/sessionStorage).
-let activeSession: AuthSession | null = null;
-let staticDemoMode = false;
+const SESSION_KEY = 'rest_os_staff_session_v1';
+const STATIC_MODE_KEY = 'rest_os_static_mode_v1';
+
+function loadStoredSession(): AuthSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthSession;
+    if (!parsed?.token || !parsed?.user?.role || !parsed?.expiresAt) return null;
+    if (Date.now() >= new Date(parsed.expiresAt).getTime()) {
+      window.localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function loadStaticMode(): boolean {
+  try {
+    return window.localStorage.getItem(STATIC_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+let activeSession: AuthSession | null = typeof window !== 'undefined' ? loadStoredSession() : null;
+let staticDemoMode = typeof window !== 'undefined' ? loadStaticMode() : false;
 const listeners = new Set<(session: AuthSession | null) => void>();
 
 export function getSession(): AuthSession | null {
@@ -12,7 +38,20 @@ export function getSession(): AuthSession | null {
 
 export function setSession(session: AuthSession | null): void {
   activeSession = session;
+  try {
+    if (session) {
+      window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } else {
+      window.localStorage.removeItem(SESSION_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
   for (const fn of listeners) fn(session);
+}
+
+export function isStaticDemoMode(): boolean {
+  return staticDemoMode;
 }
 
 export function subscribeSession(fn: (session: AuthSession | null) => void): () => void {
@@ -47,6 +86,11 @@ export async function apiFetch<T>(
     !contentType.includes('application/json')
   ) {
     staticDemoMode = true;
+    try {
+      window.localStorage.setItem(STATIC_MODE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
     return handleStaticDemoRequest<T>(path, options, activeSession);
   }
 

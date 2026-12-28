@@ -11,6 +11,12 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey, setSession } from '../lib/api.ts';
+import {
+  fetchLiveOrders,
+  publishLiveOrder,
+  subscribeLiveOrders,
+  updateLiveOrderStatus,
+} from '../lib/firestoreLive.ts';
 import { getSocket } from '../lib/socket.ts';
 import {
   formatCurrency,
@@ -58,7 +64,14 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
 
   const loadData = useCallback(async () => {
     try {
-      const res = await apiFetch<OpsBootstrap>('/api/ops/bootstrap');
+      const [res, liveOrders] = await Promise.all([
+        apiFetch<OpsBootstrap>('/api/ops/bootstrap'),
+        fetchLiveOrders(session.user.restaurantId),
+      ]);
+      const merged = new Map<string, Order>();
+      for (const o of res.orders) merged.set(o.id, o);
+      for (const o of liveOrders) merged.set(o.id, o);
+      res.orders = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       setData(res);
       setSelectedTableId((prev) => prev || res.tables[0]?.id || '');
     } catch (err) {
@@ -66,7 +79,7 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [session.user.restaurantId]);
 
   useEffect(() => {
     void loadData();
@@ -103,13 +116,28 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
     socket.on('order:created', onOrderCreated);
     socket.on('order:status_changed', onOrderUpdated);
     socket.on('table:updated', onTableUpdated);
+
+    const unsubFirestore = subscribeLiveOrders(session.user.restaurantId, (liveOrders) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const merged = new Map<string, Order>();
+        for (const o of prev.orders) merged.set(o.id, o);
+        for (const o of liveOrders) merged.set(o.id, o);
+        return {
+          ...prev,
+          orders: [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        };
+      });
+    });
+
     return () => {
       socket.off('connect', join);
       socket.off('order:created', onOrderCreated);
       socket.off('order:status_changed', onOrderUpdated);
       socket.off('table:updated', onTableUpdated);
+      unsubFirestore();
     };
-  }, [session.user.restaurantSlug]);
+  }, [session.user.restaurantSlug, session.user.restaurantId]);
 
   useEffect(() => {
     if (!toast) return;
@@ -173,6 +201,11 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
           })),
         }),
       });
+      try {
+        await publishLiveOrder(res.order);
+      } catch {
+        // fallback already saved locally/server
+      }
       setCart({});
       setNote('');
       setData((prev) =>
@@ -200,10 +233,25 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
 
   const handleMarkServed = async (orderId: string) => {
     try {
-      await apiFetch(`/api/ops/orders/${orderId}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: OrderStatus.SERVED }),
-      });
+      await updateLiveOrderStatus(session.user.restaurantId, orderId, OrderStatus.SERVED);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              orders: prev.orders.map((o) =>
+                o.id === orderId ? { ...o, status: OrderStatus.SERVED } : o
+              ),
+            }
+          : prev
+      );
+      try {
+        await apiFetch(`/api/ops/orders/${orderId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: OrderStatus.SERVED }),
+        });
+      } catch {
+        // ignore if order lives only in Firestore
+      }
       setToast('Order marked as served.');
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Status update failed.');

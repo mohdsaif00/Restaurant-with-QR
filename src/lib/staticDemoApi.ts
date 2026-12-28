@@ -24,7 +24,7 @@ import {
   type StaffMember,
 } from '../types/restaurant.ts';
 
-const STORAGE_KEY = 'restaurant_os_static_demo_v1';
+const STORAGE_KEY = 'restaurant_os_live_v2';
 const SYNC_CHANNEL = 'restaurant_os_live_sync';
 
 export type DemoSyncEvent =
@@ -205,7 +205,6 @@ function createInitialDemoDb(): DemoDb {
 
   const tables: DiningTable[] = Array.from({ length: 10 }, (_, idx) => {
     const num = idx + 1;
-    const isOccupied = [1, 3, 5, 7].includes(num);
     return {
       id: `tbl_sg_${num}`,
       restaurantId: spiceGardenId,
@@ -213,10 +212,8 @@ function createInitialDemoDb(): DemoDb {
       label: num <= 4 ? `Window ${num}` : num <= 8 ? `Main Hall ${num}` : `Booth ${num}`,
       capacity: num % 2 === 0 ? 4 : num === 9 ? 6 : 2,
       qrToken: tokens[idx],
-      status: num === 5 ? TableStatus.BILL_REQUESTED : isOccupied ? TableStatus.OCCUPIED : TableStatus.AVAILABLE,
+      status: TableStatus.AVAILABLE,
       assignedWaiterId: num <= 6 ? 'staff_waiter_sg' : 'staff_waiter_sg2',
-      sessionId: isOccupied ? `sess_sg_${num}` : undefined,
-      sessionStartedAt: isOccupied ? minutesAgoIso(25 + num * 4) : undefined,
     };
   });
   tables.push(
@@ -224,119 +221,14 @@ function createInitialDemoDb(): DemoDb {
     { id: 'tbl_bb_2', restaurantId: bombayBistroId, number: 2, label: 'Corner 2', capacity: 2, qrToken: 'bb_t2_8nL3wC5yH1zT', status: TableStatus.AVAILABLE }
   );
 
-  const orders: Order[] = [
-    {
-      id: 'ord_1041', restaurantId: spiceGardenId, orderNumber: 'SG-1041', tableId: 'tbl_sg_1', tableNumber: 1, tableLabel: 'Window 1', source: OrderSource.QR, createdBy: 'Guest (QR Table 1)',
-      items: [
-        { menuItemId: 'item_paneer_tikka', name: 'Paneer Tikka', unitPrice: 220, quantity: 1, isVeg: true, station: KitchenStation.TANDOOR, specialInstructions: 'Extra mint chutney' },
-        { menuItemId: 'item_cold_coffee', name: 'Cold Coffee', unitPrice: 120, quantity: 2, isVeg: true, station: KitchenStation.BEVERAGE },
-      ],
-      subtotal: 460, tax: 23, discount: 0, total: 483, status: OrderStatus.PENDING, paymentStatus: PaymentStatus.UNPAID,
-      specialInstructions: 'Less spicy for the tikka please.',
-      history: [{ status: OrderStatus.PENDING, changedBy: 'Guest (QR Table 1)', at: minutesAgoIso(4) }],
-      createdAt: minutesAgoIso(4), updatedAt: minutesAgoIso(4),
-    },
-    {
-      id: 'ord_1040', restaurantId: spiceGardenId, orderNumber: 'SG-1040', tableId: 'tbl_sg_3', tableNumber: 3, tableLabel: 'Window 3', source: OrderSource.WAITER, createdBy: 'Rohan Verma',
-      items: [
-        { menuItemId: 'item_butter_chicken', name: 'Butter Chicken', unitPrice: 290, quantity: 1, isVeg: false, station: KitchenStation.MAIN },
-        { menuItemId: 'item_dal_makhani', name: 'Dal Makhani', unitPrice: 190, quantity: 1, isVeg: true, station: KitchenStation.MAIN },
-        { menuItemId: 'item_chicken_biryani', name: 'Chicken Biryani', unitPrice: 240, quantity: 1, isVeg: false, station: KitchenStation.MAIN },
-      ],
-      subtotal: 720, tax: 36, discount: 0, total: 756, status: OrderStatus.ACCEPTED, paymentStatus: PaymentStatus.UNPAID,
-      history: [
-        { status: OrderStatus.PENDING, changedBy: 'Rohan Verma', at: minutesAgoIso(11) },
-        { status: OrderStatus.ACCEPTED, changedBy: 'Chef Vikram Nair', at: minutesAgoIso(9) },
-      ],
-      createdAt: minutesAgoIso(11), updatedAt: minutesAgoIso(9),
-    },
-    {
-      id: 'ord_1039', restaurantId: spiceGardenId, orderNumber: 'SG-1039', tableId: 'tbl_sg_7', tableNumber: 7, tableLabel: 'Main Hall 7', source: OrderSource.QR, createdBy: 'Guest (QR Table 7)',
-      items: [
-        { menuItemId: 'item_veg_hakka_noodles', name: 'Veg Hakka Noodles', unitPrice: 160, quantity: 2, isVeg: true, station: KitchenStation.CHINESE },
-        { menuItemId: 'item_chilli_paneer', name: 'Chilli Paneer', unitPrice: 210, quantity: 1, isVeg: true, station: KitchenStation.CHINESE, specialInstructions: 'Dry style' },
-      ],
-      subtotal: 530, tax: 26.5, discount: 0, total: 556.5, status: OrderStatus.PREPARING, paymentStatus: PaymentStatus.UNPAID,
-      history: [
-        { status: OrderStatus.PENDING, changedBy: 'Guest (QR Table 7)', at: minutesAgoIso(18) },
-        { status: OrderStatus.PREPARING, changedBy: 'Chef Vikram Nair', at: minutesAgoIso(14) },
-      ],
-      createdAt: minutesAgoIso(18), updatedAt: minutesAgoIso(14),
-    },
-    {
-      id: 'ord_1038', restaurantId: spiceGardenId, orderNumber: 'SG-1038', tableId: 'tbl_sg_5', tableNumber: 5, tableLabel: 'Main Hall 5', source: OrderSource.WAITER, createdBy: 'Rohan Verma',
-      items: [
-        { menuItemId: 'item_margherita_pizza', name: 'Margherita Pizza', unitPrice: 199, quantity: 1, isVeg: true, station: KitchenStation.PIZZA },
-        { menuItemId: 'item_chicken_burger', name: 'Chicken Burger', unitPrice: 149, quantity: 2, isVeg: false, station: KitchenStation.PIZZA },
-        { menuItemId: 'item_fresh_lime_soda', name: 'Fresh Lime Soda', unitPrice: 70, quantity: 2, isVeg: true, station: KitchenStation.BEVERAGE },
-      ],
-      subtotal: 637, tax: 31.85, discount: 0, total: 668.85, status: OrderStatus.READY, paymentStatus: PaymentStatus.UNPAID,
-      history: [
-        { status: OrderStatus.PENDING, changedBy: 'Rohan Verma', at: minutesAgoIso(24) },
-        { status: OrderStatus.READY, changedBy: 'Chef Vikram Nair', at: minutesAgoIso(2) },
-      ],
-      createdAt: minutesAgoIso(24), updatedAt: minutesAgoIso(2),
-    },
-    {
-      id: 'ord_1037', restaurantId: spiceGardenId, orderNumber: 'SG-1037', tableId: 'tbl_sg_2', tableNumber: 2, tableLabel: 'Window 2', source: OrderSource.QR, createdBy: 'Guest (QR Table 2)',
-      items: [
-        { menuItemId: 'item_mutton_biryani', name: 'Mutton Biryani', unitPrice: 320, quantity: 2, isVeg: false, station: KitchenStation.MAIN },
-        { menuItemId: 'item_gulab_jamun', name: 'Gulab Jamun', unitPrice: 60, quantity: 2, isVeg: true, station: KitchenStation.DESSERT },
-      ],
-      subtotal: 760, tax: 38, discount: 0, total: 798, status: OrderStatus.COMPLETED, paymentStatus: PaymentStatus.PAID,
-      history: [{ status: OrderStatus.COMPLETED, changedBy: 'Priya Sharma', at: minutesAgoIso(48) }],
-      createdAt: minutesAgoIso(95), updatedAt: minutesAgoIso(48),
-    },
-  ];
-
-  const payments: Payment[] = [
-    { id: 'pay_901', restaurantId: spiceGardenId, orderId: 'ord_1037', orderNumber: 'SG-1037', tableNumber: 2, method: PaymentMethod.UPI, amount: 798, status: 'CAPTURED', idempotencyKey: 'seed_pay_901', reference: 'UPI-SG-88412', createdAt: minutesAgoIso(47) },
-  ];
-
-  const customers: CustomerRecord[] = [
-    { id: 'cust_1', restaurantId: spiceGardenId, name: 'Neha Kapoor', phone: '+91 98100 22341', visits: 7, totalSpent: 5840, lastVisitAt: minutesAgoIso(48) },
-    { id: 'cust_2', restaurantId: spiceGardenId, name: 'Siddharth Joshi', phone: '+91 98201 77412', visits: 4, totalSpent: 3420, lastVisitAt: minutesAgoIso(160) },
-    { id: 'cust_3', restaurantId: spiceGardenId, name: 'Meera Iyer', phone: '+91 99104 51209', visits: 11, totalSpent: 9810, lastVisitAt: minutesAgoIso(60 * 22) },
-  ];
-
-  const feedback: FeedbackEntry[] = [
-    { id: 'fb_1', restaurantId: spiceGardenId, orderId: 'ord_1037', tableNumber: 2, rating: 5, comment: 'Mutton Biryani came steaming hot and QR ordering was super quick.', createdAt: minutesAgoIso(42) },
-    { id: 'fb_2', restaurantId: spiceGardenId, tableNumber: 6, rating: 5, comment: 'Great ambience and attentive staff.', createdAt: minutesAgoIso(60 * 18) },
-  ];
-
-  const auditLogs: AuditLogEntry[] = [
-    { id: 'aud_1', restaurantId: spiceGardenId, actorName: 'Priya Sharma', actorRole: 'RESTAURANT_ADMIN', action: 'Menu Initialized', details: 'Published 27 items across 7 categories for Spice Garden.', createdAt: minutesAgoIso(60 * 12) },
-    { id: 'aud_2', restaurantId: spiceGardenId, actorName: 'Priya Sharma', actorRole: 'RESTAURANT_ADMIN', action: 'QR Tokens Issued', details: 'Generated QR tokens for Tables 1–10.', createdAt: minutesAgoIso(60 * 10) },
-  ];
-
-  const pattern = [14200, 16800, 15400, 19200, 22600, 28900, 31400, 15800, 18400, 17900, 21500, 24800, 29700, 26300];
+  const orders: Order[] = [];
+  const payments: Payment[] = [];
+  const customers: CustomerRecord[] = [];
+  const feedback: FeedbackEntry[] = [];
+  const auditLogs: AuditLogEntry[] = [];
   const historicalSales: Record<string, HistoricalDaySale[]> = {
-    [spiceGardenId]: pattern.map((rev, idx) => {
-      const d = new Date(Date.now() - (13 - idx) * 86_400_000);
-      const totalOrd = Math.round(rev / 610);
-      const qrOrd = Math.round(totalOrd * 0.62);
-      return {
-        date: d.toISOString().slice(0, 10),
-        label: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
-        revenue: rev,
-        orders: totalOrd,
-        qrOrders: qrOrd,
-        waiterOrders: totalOrd - qrOrd,
-      };
-    }),
-    [bombayBistroId]: pattern.slice(7).map((rev, idx) => {
-      const d = new Date(Date.now() - (6 - idx) * 86_400_000);
-      const scaled = Math.round(rev * 0.52);
-      const totalOrd = Math.round(scaled / 540);
-      return {
-        date: d.toISOString().slice(0, 10),
-        label: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
-        revenue: scaled,
-        orders: totalOrd,
-        qrOrders: Math.round(totalOrd * 0.58),
-        waiterOrders: totalOrd - Math.round(totalOrd * 0.58),
-      };
-    }),
+    [spiceGardenId]: [],
+    [bombayBistroId]: [],
   };
 
   return {
@@ -351,7 +243,7 @@ function createInitialDemoDb(): DemoDb {
     feedback,
     auditLogs,
     historicalSales,
-    orderSeq: 1042,
+    orderSeq: 1001,
   };
 }
 

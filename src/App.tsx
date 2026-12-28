@@ -110,11 +110,17 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const qMenu = params.get('menu');
     const qTable = params.get('table');
-    if (qMenu && qTable && /^[a-z0-9-]+$/.test(qMenu) && /^[a-zA-Z0-9_-]+$/.test(qTable)) {
+    if (qMenu && /^[a-z0-9-]+$/.test(qMenu)) {
+      const safeTable =
+        qTable && /^[a-zA-Z0-9_-]+$/.test(qTable)
+          ? qTable
+          : qMenu === 'bombay-bistro'
+          ? 'bb_t1_4xK9pM2vR7qN'
+          : 'sg_t1_9kF2mQ7pX4vR';
       return (
         <CustomerMenuView
           restaurantSlug={qMenu}
-          tableToken={qTable}
+          tableToken={safeTable}
           onNavigate={navigate}
         />
       );

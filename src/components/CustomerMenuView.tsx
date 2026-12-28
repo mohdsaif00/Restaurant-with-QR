@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey } from '../lib/api.ts';
 import { getSocket } from '../lib/socket.ts';
+import { publishLiveOrder, subscribeLiveOrders } from '../lib/firestoreLive.ts';
 import { subscribeDemoEvents } from '../lib/staticDemoApi.ts';
 import { useOnlineStatus } from '../hooks/usePWA.ts';
 import {
@@ -47,6 +48,13 @@ const PROGRESS_STEPS: OrderStatus[] = [
   OrderStatus.SERVED,
 ];
 
+interface PublicTableOption {
+  number: number;
+  label: string;
+  capacity: number;
+  qrToken: string;
+}
+
 export function CustomerMenuView({
   restaurantSlug,
   tableToken,
@@ -54,6 +62,7 @@ export function CustomerMenuView({
 }: CustomerMenuViewProps) {
   const isOnline = useOnlineStatus();
   const [data, setData] = useState<PublicMenuPayload | null>(null);
+  const [availableTables, setAvailableTables] = useState<PublicTableOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -65,6 +74,16 @@ export function CustomerMenuView({
 
   const [cart, setCart] = useState<Record<string, CartLine>>({});
   const [cartOpen, setCartOpen] = useState(false);
+  const [selectedTableNumber, setSelectedTableNumber] = useState('');
+  const [tableError, setTableError] = useState('');
+  const [myOrders, setMyOrders] = useState<Order[]>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(`rest_os_my_orders_${restaurantSlug}`);
+      return raw ? (JSON.parse(raw) as Order[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [orderNote, setOrderNote] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -76,19 +95,44 @@ export function CustomerMenuView({
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackSent, setFeedbackSent] = useState(false);
 
+  const persistMyOrders = useCallback(
+    (orders: Order[]) => {
+      try {
+        window.sessionStorage.setItem(`rest_os_my_orders_${restaurantSlug}`, JSON.stringify(orders));
+      } catch {
+        // ignore sessionStorage errors
+      }
+    },
+    [restaurantSlug]
+  );
+
   const loadMenu = useCallback(async () => {
     try {
-      const payload = await apiFetch<PublicMenuPayload>(
-        `/api/public/menu/${encodeURIComponent(restaurantSlug)}/${encodeURIComponent(tableToken)}`
-      );
+      const [payload, tableRes] = await Promise.all([
+        apiFetch<PublicMenuPayload>(
+          `/api/public/menu/${encodeURIComponent(restaurantSlug)}/${encodeURIComponent(tableToken)}`
+        ),
+        apiFetch<{ tables: PublicTableOption[] }>(
+          `/api/public/restaurants/${encodeURIComponent(restaurantSlug)}/tables`
+        ),
+      ]);
       setData(payload);
+      setAvailableTables(tableRes.tables || []);
+      // Keep only live updates for orders placed in this customer session
+      setMyOrders((prev) => {
+        if (!prev.length) return prev;
+        const freshMap = new Map(payload.activeOrders.map((o) => [o.id, o]));
+        const next = prev.map((o) => freshMap.get(o.id) ?? o);
+        persistMyOrders(next);
+        return next;
+      });
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load menu.');
     } finally {
       setLoading(false);
     }
-  }, [restaurantSlug, tableToken]);
+  }, [restaurantSlug, tableToken, persistMyOrders]);
 
   useEffect(() => {
     setLoading(true);
@@ -111,38 +155,52 @@ export function CustomerMenuView({
     join();
     socket.on('connect', join);
 
-    const onOrderCreated = (order: Order) => {
-      setData((prev) => {
-        if (!prev || order.tableId !== prev.table.id) return prev;
-        if (prev.activeOrders.some((o) => o.id === order.id)) return prev;
-        return { ...prev, activeOrders: [order, ...prev.activeOrders] };
-      });
-    };
     const onOrderStatus = (order: Order) => {
-      setData((prev) => {
-        if (!prev || order.tableId !== prev.table.id) return prev;
-        return {
-          ...prev,
-          activeOrders: prev.activeOrders.map((o) => (o.id === order.id ? order : o)),
-        };
+      setMyOrders((prev) => {
+        if (!prev.some((o) => o.id === order.id)) return prev;
+        const next = prev.map((o) => (o.id === order.id ? order : o));
+        persistMyOrders(next);
+        return next;
       });
     };
     const onMenuUpdated = () => {
       void loadMenu();
     };
 
-    socket.on('order:created', onOrderCreated);
     socket.on('order:status_changed', onOrderStatus);
     socket.on('menu:updated', onMenuUpdated);
 
     const unsubDemo = subscribeDemoEvents((ev) => {
-      if (ev.type === 'order:created') onOrderCreated(ev.payload);
       if (ev.type === 'order:status_changed') onOrderStatus(ev.payload);
     });
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'restaurant_os_static_demo_v1') void loadMenu();
+      if (e.key === 'restaurant_os_live_v2') void loadMenu();
     };
     window.addEventListener('storage', onStorage);
+
+    const restId = data?.restaurant.id;
+    const unsubFirestore = restId
+      ? subscribeLiveOrders(restId, (liveOrders) => {
+          setMyOrders((prev) => {
+            if (!prev.length) return prev;
+            const freshMap = new Map(liveOrders.map((o) => [o.id, o]));
+            let changed = false;
+            const next = prev.map((o) => {
+              const live = freshMap.get(o.id);
+              if (live && (live.status !== o.status || live.paymentStatus !== o.paymentStatus)) {
+                changed = true;
+                return { ...o, status: live.status, paymentStatus: live.paymentStatus, updatedAt: live.updatedAt };
+              }
+              return o;
+            });
+            if (changed) {
+              persistMyOrders(next);
+              return next;
+            }
+            return prev;
+          });
+        })
+      : () => {};
 
     const poll = window.setInterval(() => {
       if (!socket.connected) void loadMenu();
@@ -150,14 +208,14 @@ export function CustomerMenuView({
 
     return () => {
       socket.off('connect', join);
-      socket.off('order:created', onOrderCreated);
       socket.off('order:status_changed', onOrderStatus);
       socket.off('menu:updated', onMenuUpdated);
       unsubDemo();
+      unsubFirestore();
       window.removeEventListener('storage', onStorage);
       window.clearInterval(poll);
     };
-  }, [restaurantSlug, tableToken, loadMenu]);
+  }, [restaurantSlug, tableToken, loadMenu, persistMyOrders, data?.restaurant.id]);
 
   useEffect(() => {
     if (!toast) return;
@@ -216,19 +274,28 @@ export function CustomerMenuView({
     });
   };
 
+  const selectedTable = availableTables.find((t) => String(t.number) === selectedTableNumber);
+  const activeTableToken = selectedTable?.qrToken || tableToken;
+
   const handlePlaceOrder = async () => {
     if (!data || !cartLines.length) return;
+    if (!selectedTableNumber || !selectedTable) {
+      setTableError('Please select your table number to submit your order.');
+      setCartOpen(true);
+      return;
+    }
     if (!isOnline) {
       setToast('You appear offline. Reconnect before placing your order.');
       return;
     }
+    setTableError('');
     setSubmitting(true);
     try {
       const res = await apiFetch<{ order: Order }>('/api/public/orders', {
         method: 'POST',
         body: JSON.stringify({
           restaurantSlug,
-          tableToken,
+          tableToken: selectedTable.qrToken,
           source: OrderSource.QR,
           idempotencyKey: makeIdempotencyKey('qr'),
           specialInstructions: orderNote.trim() || undefined,
@@ -241,16 +308,23 @@ export function CustomerMenuView({
           })),
         }),
       });
+      // Sync straight to Firestore so Chef Display & Waiter on separate phones see it instantly
+      try {
+        await publishLiveOrder(res.order);
+      } catch (fsErr) {
+        console.warn('Firestore live order publish warning:', fsErr);
+      }
       setCart({});
       setOrderNote('');
       setCartOpen(false);
-      setData((prev) =>
-        prev && !prev.activeOrders.some((o) => o.id === res.order.id)
-          ? { ...prev, activeOrders: [res.order, ...prev.activeOrders] }
-          : prev
-      );
+      setMyOrders((prev) => {
+        if (prev.some((o) => o.id === res.order.id)) return prev;
+        const next = [res.order, ...prev];
+        persistMyOrders(next);
+        return next;
+      });
       setTab('orders');
-      setToast(`Order ${res.order.orderNumber} sent to the kitchen.`);
+      setToast(`Order ${res.order.orderNumber} sent to the kitchen for Table ${res.order.tableNumber}.`);
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Order could not be placed.');
     } finally {
@@ -260,7 +334,7 @@ export function CustomerMenuView({
 
   const handleRequestBill = async () => {
     try {
-      await apiFetch(`/api/public/bill-request/${restaurantSlug}/${tableToken}`, {
+      await apiFetch(`/api/public/bill-request/${restaurantSlug}/${activeTableToken}`, {
         method: 'POST',
       });
       setToast('Bill requested. Your waiter has been notified.');
@@ -275,8 +349,8 @@ export function CustomerMenuView({
         method: 'POST',
         body: JSON.stringify({
           restaurantSlug,
-          tableToken,
-          orderId: data?.activeOrders[0]?.id,
+          tableToken: activeTableToken,
+          orderId: myOrders[0]?.id,
           rating,
           comment: feedbackComment.trim(),
         }),
@@ -348,7 +422,9 @@ export function CustomerMenuView({
                 {data.restaurant.name}
               </h1>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate tabular-nums">
-                Table {data.table.number} · {data.table.label}
+                {selectedTable
+                  ? `Table ${selectedTable.number} · ${selectedTable.label}`
+                  : 'Select items, then pick your table number'}
               </p>
             </div>
           </div>
@@ -375,7 +451,7 @@ export function CustomerMenuView({
                   : 'text-zinc-600 dark:text-zinc-400'
               }`}
             >
-              Orders ({data.activeOrders.length})
+              Orders ({myOrders.length})
             </button>
           </div>
           </div>
@@ -595,11 +671,11 @@ export function CustomerMenuView({
               </div>
             </div>
 
-            {data.activeOrders.length === 0 ? (
+            {myOrders.length === 0 ? (
               <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-10 text-center">
                 <ClipboardList className="w-8 h-8 text-zinc-400 mx-auto" />
                 <p className="mt-3 text-sm font-medium text-zinc-800 dark:text-zinc-200">
-                  No orders placed yet for Table {data.table.number}
+                  No orders placed yet in this visit
                 </p>
                 <button
                   type="button"
@@ -610,7 +686,7 @@ export function CustomerMenuView({
                 </button>
               </div>
             ) : (
-              data.activeOrders.map((order) => {
+              myOrders.map((order) => {
                 const currentStep = Math.max(
                   0,
                   PROGRESS_STEPS.indexOf(
@@ -734,7 +810,9 @@ export function CustomerMenuView({
                   Your order
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Table {data.table.number} · {data.table.label}
+                  {selectedTable
+                    ? `Table ${selectedTable.number} · ${selectedTable.label}`
+                    : 'Choose your table number below (required)'}
                 </p>
               </div>
               <button
@@ -748,6 +826,49 @@ export function CustomerMenuView({
             </div>
 
             <div className="p-6 overflow-y-auto space-y-4">
+              {/* Compulsory Table Number Selector */}
+              <div
+                className={`rounded-xl border p-4 ${
+                  tableError
+                    ? 'border-red-500 bg-red-50 dark:bg-red-950/30'
+                    : 'border-orange-200 dark:border-orange-900/50 bg-orange-50/60 dark:bg-orange-950/20'
+                }`}
+              >
+                <label className="block text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                  Table number <span className="text-red-600">*</span>
+                </label>
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+                  Required so the waiter &amp; kitchen know where to deliver your order.
+                </p>
+                <div className="mt-3 grid grid-cols-5 gap-2">
+                  {availableTables.map((t) => {
+                    const active = String(t.number) === selectedTableNumber;
+                    return (
+                      <button
+                        key={t.number}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTableNumber(String(t.number));
+                          setTableError('');
+                        }}
+                        className={`h-10 rounded-lg font-mono text-sm font-bold border transition ${
+                          active
+                            ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
+                            : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 hover:border-orange-400'
+                        }`}
+                      >
+                        {t.number}
+                      </button>
+                    );
+                  })}
+                </div>
+                {tableError && (
+                  <p className="mt-2 text-xs font-semibold text-red-600 dark:text-red-400">
+                    {tableError}
+                  </p>
+                )}
+              </div>
+
               {cartLines.map(({ item, quantity, note }) => (
                 <div key={item.id} className="pb-4 border-b border-zinc-100 dark:border-zinc-800">
                   <div className="flex items-center justify-between gap-3">
@@ -846,7 +967,9 @@ export function CustomerMenuView({
               >
                 {submitting
                   ? 'Sending to kitchen...'
-                  : `Place order · ${formatCurrency(cartTotal, symbol)}`}
+                  : selectedTable
+                  ? `Place order · Table ${selectedTable.number} · ${formatCurrency(cartTotal, symbol)}`
+                  : `Select table & place order · ${formatCurrency(cartTotal, symbol)}`}
               </button>
             </div>
           </div>

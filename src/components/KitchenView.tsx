@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, LogOut, Volume2, VolumeX } from 'lucide-react';
 import { apiFetch, setSession } from '../lib/api.ts';
+import { fetchLiveOrders, subscribeLiveOrders, updateLiveOrderStatus } from '../lib/firestoreLive.ts';
 import { getSocket } from '../lib/socket.ts';
 import { playKitchenChime } from '../lib/sound.ts';
 import { subscribeDemoEvents } from '../lib/staticDemoApi.ts';
@@ -74,16 +75,26 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
   const [connected, setConnected] = useState(false);
   const [alertBanner, setAlertBanner] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [cloudSynced, setCloudSynced] = useState(false);
+  const seenIdsRef = useRef<Set<string>>(new Set());
 
   const loadOrders = useCallback(async () => {
     try {
-      const res = await apiFetch<{ restaurant: Restaurant; orders: Order[] }>('/api/ops/bootstrap');
+      const [res, liveOrders] = await Promise.all([
+        apiFetch<{ restaurant: Restaurant; orders: Order[] }>('/api/ops/bootstrap'),
+        fetchLiveOrders(session.user.restaurantId),
+      ]);
       setRestaurant(res.restaurant);
-      setOrders(res.orders);
+      const merged = new Map<string, Order>();
+      for (const o of res.orders) merged.set(o.id, o);
+      for (const o of liveOrders) merged.set(o.id, o);
+      const list = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      for (const o of list) seenIdsRef.current.add(o.id);
+      setOrders(list);
     } catch {
-      // handled gracefully on next poll
+      // handled gracefully on next snapshot
     }
-  }, []);
+  }, [session.user.restaurantId]);
 
   useEffect(() => {
     void loadOrders();
@@ -91,6 +102,7 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
 
   useEffect(() => {
     const slug = session.user.restaurantSlug;
+    const restaurantId = session.user.restaurantId;
     const socket = getSocket();
 
     const handleConnect = () => {
@@ -109,6 +121,7 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
         if (soundEnabled) playKitchenChime();
         setAlertBanner(`New ${order.source} order ${order.orderNumber} — Table ${order.tableNumber}`);
         window.setTimeout(() => setAlertBanner(''), 5000);
+        seenIdsRef.current.add(order.id);
         return [order, ...prev];
       });
     };
@@ -125,14 +138,37 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
       if (ev.type === 'order:status_changed') onOrderStatus(ev.payload);
     });
     const onStorage = (e: StorageEvent) => {
-      if (e.key === 'restaurant_os_static_demo_v1') void loadOrders();
+      if (e.key === 'restaurant_os_live_v2') void loadOrders();
     };
     window.addEventListener('storage', onStorage);
 
-    // Polling fallback if WebSocket drops
+    // Real-time Firestore listener so orders placed on any phone appear instantly
+    const unsubFirestore = subscribeLiveOrders(restaurantId, (liveOrders, { isInitial }) => {
+      setCloudSynced(true);
+      if (!isInitial) {
+        const brandNew = liveOrders.find(
+          (o) => !seenIdsRef.current.has(o.id) && o.status === OrderStatus.PENDING
+        );
+        if (brandNew) {
+          if (soundEnabled) playKitchenChime();
+          setAlertBanner(
+            `New ${brandNew.source} order ${brandNew.orderNumber} — Table ${brandNew.tableNumber}`
+          );
+          window.setTimeout(() => setAlertBanner(''), 5000);
+        }
+      }
+      for (const o of liveOrders) seenIdsRef.current.add(o.id);
+      setOrders((prev) => {
+        const merged = new Map<string, Order>();
+        for (const o of prev) merged.set(o.id, o);
+        for (const o of liveOrders) merged.set(o.id, o);
+        return [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      });
+    });
+
     const poll = window.setInterval(() => {
       if (!socket.connected) void loadOrders();
-    }, 5_000);
+    }, 8_000);
 
     return () => {
       socket.off('connect', handleConnect);
@@ -140,19 +176,29 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
       socket.off('order:created', onOrderCreated);
       socket.off('order:status_changed', onOrderStatus);
       unsubDemo();
+      unsubFirestore();
       window.removeEventListener('storage', onStorage);
       window.clearInterval(poll);
     };
-  }, [session.user.restaurantSlug, soundEnabled, loadOrders]);
+  }, [session.user.restaurantSlug, session.user.restaurantId, soundEnabled, loadOrders]);
 
   const advanceOrder = async (orderId: string, nextStatus: OrderStatus) => {
     setBusyOrderId(orderId);
     try {
-      const res = await apiFetch<{ order: Order }>(`/api/ops/orders/${orderId}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+      await updateLiveOrderStatus(session.user.restaurantId, orderId, nextStatus);
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, status: nextStatus, updatedAt: new Date().toISOString() } : o
+        )
+      );
+      try {
+        await apiFetch<{ order: Order }>(`/api/ops/orders/${orderId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: nextStatus }),
+        });
+      } catch {
+        // Order may live in Firestore across devices in static mode
+      }
     } catch (err) {
       setAlertBanner(err instanceof Error ? err.message : 'Status update failed.');
       window.setTimeout(() => setAlertBanner(''), 4000);
@@ -189,10 +235,12 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
             <p className="text-xs text-zinc-400 flex items-center gap-2">
               <span
                 className={`inline-block w-2 h-2 rounded-full ${
-                  connected ? 'bg-emerald-400' : 'bg-amber-400'
+                  cloudSynced || connected ? 'bg-emerald-400' : 'bg-amber-400'
                 }`}
               />
-              <span>{connected ? 'Live sync connected' : 'Reconnecting (polling fallback)'}</span>
+              <span>
+                {cloudSynced || connected ? 'Live sync connected' : 'Connecting to live queue...'}
+              </span>
               <span aria-hidden="true">·</span>
               <span>{session.user.name}</span>
             </p>

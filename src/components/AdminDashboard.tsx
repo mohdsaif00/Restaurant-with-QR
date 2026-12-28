@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey, setSession } from '../lib/api.ts';
+import { fetchLiveOrders, subscribeLiveOrders } from '../lib/firestoreLive.ts';
 import { getSocket } from '../lib/socket.ts';
 import {
   formatCurrency,
@@ -128,7 +129,14 @@ export function AdminDashboard({
   const loadOverview = useCallback(async () => {
     try {
       const qs = isSuperAdmin ? `?restaurantId=${encodeURIComponent(activeRestaurantId)}` : '';
-      const res = await apiFetch<AdminOverviewPayload>(`/api/admin/overview${qs}`);
+      const [res, liveOrders] = await Promise.all([
+        apiFetch<AdminOverviewPayload>(`/api/admin/overview${qs}`),
+        fetchLiveOrders(activeRestaurantId),
+      ]);
+      const merged = new Map<string, Order>();
+      for (const o of res.orders) merged.set(o.id, o);
+      for (const o of liveOrders) merged.set(o.id, o);
+      res.orders = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       setData(res);
       setSettingsDraft(res.restaurant);
       if (!itemCatId && res.categories[0]) setItemCatId(res.categories[0].id);
@@ -157,14 +165,27 @@ export function AdminDashboard({
       setToast(`Bill requested at ${ev.tableLabel}.`);
       void loadOverview();
     });
+    const unsubFirestore = subscribeLiveOrders(activeRestaurantId, (liveOrders) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const merged = new Map<string, Order>();
+        for (const o of prev.orders) merged.set(o.id, o);
+        for (const o of liveOrders) merged.set(o.id, o);
+        return {
+          ...prev,
+          orders: [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        };
+      });
+    });
     return () => {
       socket.off('connect', join);
       socket.off('order:created', refresh);
       socket.off('order:status_changed', refresh);
       socket.off('table:updated', refresh);
       socket.off('bill:requested');
+      unsubFirestore();
     };
-  }, [data?.restaurant.slug, loadOverview]);
+  }, [data?.restaurant.slug, activeRestaurantId, loadOverview]);
 
   useEffect(() => {
     if (!toast) return;

@@ -114,6 +114,28 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // Zero-PII live order document synced across QR guests, Chef Display, and Waiters.
+    function isValidLiveOrder(data, restaurantId) {
+      return data.keys().hasAll(['restaurantId', 'orderNumber', 'tableId', 'tableNumber', 'tableLabel', 'source', 'items', 'subtotal', 'tax', 'discount', 'total', 'status', 'paymentStatus', 'createdAtMs', 'updatedAtMs']) &&
+        data.keys().hasOnly(['restaurantId', 'orderNumber', 'tableId', 'tableNumber', 'tableLabel', 'source', 'items', 'subtotal', 'tax', 'discount', 'total', 'status', 'paymentStatus', 'specialInstructions', 'createdAtMs', 'updatedAtMs']) &&
+        data.restaurantId == restaurantId &&
+        data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 40 &&
+        data.tableId is string && data.tableId.size() >= 1 && data.tableId.size() <= 128 &&
+        data.tableNumber is number && data.tableNumber >= 1 && data.tableNumber <= 500 &&
+        data.tableLabel is string && data.tableLabel.size() >= 1 && data.tableLabel.size() <= 60 &&
+        data.source in ['QR', 'WAITER'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 30 && data.items[0] is map &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 1000000 &&
+        data.tax is number && data.tax >= 0 && data.tax <= 500000 &&
+        data.discount is number && data.discount >= 0 && data.discount <= 1000000 &&
+        data.total is number && data.total >= 0 && data.total <= 1500000 &&
+        data.status in ['PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'CANCELLED'] &&
+        data.paymentStatus in ['UNPAID', 'PAID', 'REFUNDED'] &&
+        (!('specialInstructions' in data) || (data.specialInstructions is string && data.specialInstructions.size() <= 400)) &&
+        data.createdAtMs is number && data.createdAtMs > 0 &&
+        data.updatedAtMs is number && data.updatedAtMs > 0;
+    }
+
     function isValidPayment(data, restaurantId) {
       return data.keys().hasAll(['restaurantId', 'orderId', 'method', 'amount', 'status', 'idempotencyKey', 'createdAt']) &&
         data.keys().hasOnly(['restaurantId', 'orderId', 'method', 'amount', 'status', 'idempotencyKey', 'reference', 'createdAt']) &&
@@ -197,6 +219,15 @@ service cloud.firestore {
         allow list: if isVerified() && resource.data.restaurantId == restaurantId && (isAdmin() || isRestaurantOwner(restaurantId) || resource.data.ownerId == request.auth.uid);
         allow create: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && isValidOrder(incoming(), restaurantId) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/restaurants/$(restaurantId));
         allow update: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && isValidOrder(incoming(), restaurantId) && (isAdmin() || isRestaurantOwner(restaurantId)) && !(existing().status in ['COMPLETED', 'CANCELLED']) && incoming().restaurantId == existing().restaurantId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt']);
+        allow delete: if isAdmin() && isValidId(restaurantId) && isValidId(orderId);
+      }
+
+      // Cross-device real-time kitchen queue (zero PII — no customer name/phone/email stored here).
+      match /liveOrders/{orderId} {
+        allow get: if isValidId(restaurantId) && isValidId(orderId);
+        allow list: if resource.data.restaurantId == restaurantId;
+        allow create: if isValidId(restaurantId) && isValidId(orderId) && isValidLiveOrder(incoming(), restaurantId) && incoming().status == 'PENDING' && incoming().paymentStatus == 'UNPAID';
+        allow update: if isValidId(restaurantId) && isValidId(orderId) && isValidLiveOrder(incoming(), restaurantId) && incoming().restaurantId == existing().restaurantId && incoming().createdAtMs == existing().createdAtMs && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAtMs']);
         allow delete: if isAdmin() && isValidId(restaurantId) && isValidId(orderId);
       }
 
