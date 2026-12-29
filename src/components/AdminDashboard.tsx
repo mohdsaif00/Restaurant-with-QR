@@ -19,7 +19,13 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey, setSession } from '../lib/api.ts';
-import { fetchLiveOrders, subscribeLiveOrders, updateLiveOrderStatus } from '../lib/firestoreLive.ts';
+import {
+  archiveLiveOrder,
+  fetchLiveOrders,
+  subscribeLiveOrders,
+  updateLiveOrderPayment,
+  updateLiveOrderStatus,
+} from '../lib/firestoreLive.ts';
 import { getSocket } from '../lib/socket.ts';
 import {
   formatCurrency,
@@ -41,10 +47,11 @@ import {
   type Restaurant,
   type StaffMember,
 } from '../types/restaurant.ts';
+import { AdminOrdersSection } from './admin/AdminOrdersSection.tsx';
 import { AdminOverviewSection } from './admin/AdminOverviewSection.tsx';
 import { AdminTablesQRSection } from './admin/AdminTablesQRSection.tsx';
 import { PWAInstallButton } from './shared/PWAInstallButton.tsx';
-import { formatTimeAgo, OrderStatusText, VegIndicator } from './shared/StatusLabels.tsx';
+import { formatTimeAgo, VegIndicator } from './shared/StatusLabels.tsx';
 
 type AdminSection =
   | 'dashboard'
@@ -126,6 +133,14 @@ export function AdminDashboard({
   const [tenantPlan, setTenantPlan] = useState<'STARTER' | 'GROWTH' | 'ENTERPRISE'>('GROWTH');
 
   const isSuperAdmin = session.user.role === UserRole.SUPER_ADMIN;
+  const isCashier = session.user.role === UserRole.CASHIER;
+  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isCashier && section !== 'orders' && section !== 'payments') {
+      setSection('orders');
+    }
+  }, [isCashier, section]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -140,8 +155,13 @@ export function AdminDashboard({
       const mergedOrders = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       res.orders = mergedOrders;
 
-      // Recompute headline KPIs so orders placed from other phones are reflected on Dashboard & Analytics.
-      const validOrders = mergedOrders.filter((o) => o.status !== OrderStatus.CANCELLED);
+      // Recompute headline KPIs excluding archived, cancelled, and rejected orders.
+      const validOrders = mergedOrders.filter(
+        (o) =>
+          !o.archived &&
+          o.status !== OrderStatus.CANCELLED &&
+          o.status !== OrderStatus.REJECTED
+      );
       const liveRevenue = Math.round(validOrders.reduce((s, o) => s + o.total, 0) * 100) / 100;
       res.analytics = {
         ...res.analytics,
@@ -340,11 +360,16 @@ export function AdminDashboard({
     }
   };
 
-  const updateOrder = async (order: Order, status: OrderStatus) => {
+  const updateOrder = async (order: Order, status: OrderStatus, reason?: string) => {
+    setBusyOrderId(order.id);
     let cloudUpdated = false;
     let cloudErr: Error | null = null;
     try {
-      const res = await updateLiveOrderStatus(order.restaurantId, order.id, status);
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, status, {
+        reason,
+        actorName: session.user.name,
+        existingHistory: order.history,
+      });
       cloudUpdated = res.updated;
     } catch (err) {
       cloudErr = err instanceof Error ? err : new Error('Cloud sync update failed.');
@@ -353,15 +378,28 @@ export function AdminDashboard({
     let apiUpdated = false;
     let apiErr: Error | null = null;
     try {
-      await apiFetch(`/api/ops/orders/${order.id}/status${qs}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status, orderSnapshot: order }),
-      });
+      if (status === OrderStatus.REJECTED) {
+        await apiFetch(`/api/ops/orders/${order.id}/reject${qs}`, {
+          method: 'POST',
+          body: JSON.stringify({ reason, orderSnapshot: order }),
+        });
+      } else if (status === OrderStatus.CANCELLED) {
+        await apiFetch(`/api/ops/orders/${order.id}/cancel${qs}`, {
+          method: 'POST',
+          body: JSON.stringify({ reason, orderSnapshot: order }),
+        });
+      } else {
+        await apiFetch(`/api/ops/orders/${order.id}/status${qs}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status, reason, orderSnapshot: order }),
+        });
+      }
       apiUpdated = true;
     } catch (err) {
       apiErr = err instanceof Error ? err : new Error('Status update failed.');
     }
 
+    setBusyOrderId(null);
     if (!cloudUpdated && !apiUpdated) {
       setToast(cloudErr?.message || apiErr?.message || 'Status update failed.');
       return;
@@ -381,15 +419,33 @@ export function AdminDashboard({
     setToast(`Order ${order.orderNumber} moved to ${status}.`);
   };
 
-  const captureDemoPayment = async (order: Order, method: PaymentMethod) => {
+  const updateOrderPaymentState = async (
+    order: Order,
+    paymentStatus: PaymentStatus,
+    paymentMethod?: PaymentMethod,
+    confirmReceived = false
+  ) => {
+    setBusyOrderId(order.id);
+    const effectiveStatus =
+      paymentStatus === PaymentStatus.PAID &&
+      paymentMethod === PaymentMethod.UPI &&
+      !confirmReceived
+        ? PaymentStatus.PENDING
+        : paymentStatus;
+
     let cloudUpdated = false;
     let cloudErr: Error | null = null;
     try {
-      const res = await updateLiveOrderStatus(
+      const res = await updateLiveOrderPayment(
         order.restaurantId,
         order.id,
-        order.status,
-        PaymentStatus.PAID
+        effectiveStatus,
+        {
+          paymentMethod,
+          actorName: session.user.name,
+          existingStatus: order.status,
+          existingHistory: order.history,
+        }
       );
       cloudUpdated = res.updated;
     } catch (err) {
@@ -399,22 +455,24 @@ export function AdminDashboard({
     let apiUpdated = false;
     let apiErr: Error | null = null;
     try {
-      await apiFetch(`/api/admin/payments/demo${qs}`, {
-        method: 'POST',
+      await apiFetch(`/api/ops/orders/${order.id}/payment${qs}`, {
+        method: 'PATCH',
         body: JSON.stringify({
-          orderId: order.id,
-          method,
+          paymentStatus,
+          paymentMethod,
+          confirmReceived,
           idempotencyKey: makeIdempotencyKey('pay'),
           orderSnapshot: order,
         }),
       });
       apiUpdated = true;
     } catch (err) {
-      apiErr = err instanceof Error ? err : new Error('Payment failed.');
+      apiErr = err instanceof Error ? err : new Error('Payment update failed.');
     }
 
+    setBusyOrderId(null);
     if (!cloudUpdated && !apiUpdated) {
-      setToast(cloudErr?.message || apiErr?.message || 'Payment failed.');
+      setToast(cloudErr?.message || apiErr?.message || 'Payment update failed.');
       return;
     }
 
@@ -424,14 +482,100 @@ export function AdminDashboard({
             ...prev,
             orders: prev.orders.map((o) =>
               o.id === order.id
-                ? { ...o, paymentStatus: PaymentStatus.PAID, updatedAt: new Date().toISOString() }
+                ? {
+                    ...o,
+                    paymentStatus: effectiveStatus,
+                    paymentMethod: paymentMethod ?? o.paymentMethod,
+                    updatedAt: new Date().toISOString(),
+                  }
                 : o
             ),
           }
         : prev
     );
     await loadOverview();
-    setToast(`Payment recorded for ${order.orderNumber} via ${method}.`);
+    setToast(
+      `Payment for ${order.orderNumber} set to ${effectiveStatus}${
+        paymentMethod ? ` (${paymentMethod})` : ''
+      }.`
+    );
+  };
+
+  const toggleArchiveOrder = async (order: Order, archived: boolean) => {
+    setBusyOrderId(order.id);
+    let cloudUpdated = false;
+    let cloudErr: Error | null = null;
+    try {
+      const res = await archiveLiveOrder(order.restaurantId, order.id, archived, {
+        actorName: session.user.name,
+        existingHistory: order.history,
+      });
+      cloudUpdated = res.updated;
+    } catch (err) {
+      cloudErr = err instanceof Error ? err : new Error('Cloud archive failed.');
+    }
+
+    let apiUpdated = false;
+    let apiErr: Error | null = null;
+    try {
+      await apiFetch(`/api/ops/orders/${order.id}/archive${qs}`, {
+        method: 'POST',
+        body: JSON.stringify({ archived, orderSnapshot: order }),
+      });
+      apiUpdated = true;
+    } catch (err) {
+      apiErr = err instanceof Error ? err : new Error('Archive update failed.');
+    }
+
+    setBusyOrderId(null);
+    if (!cloudUpdated && !apiUpdated) {
+      setToast(cloudErr?.message || apiErr?.message || 'Unable to archive order.');
+      return;
+    }
+
+    await loadOverview();
+    setToast(`Order ${order.orderNumber} ${archived ? 'archived' : 'restored'}.`);
+  };
+
+  const handleDeleteOrder = async (order: Order) => {
+    setBusyOrderId(order.id);
+    try {
+      await archiveLiveOrder(order.restaurantId, order.id, true, {
+        actorName: session.user.name,
+        existingHistory: order.history,
+      }).catch(() => undefined);
+      await apiFetch(`/api/admin/orders/${order.id}${qs}`, { method: 'DELETE' }).catch(
+        () => undefined
+      );
+      await loadOverview();
+      setToast(
+        order.status === OrderStatus.COMPLETED || order.paymentStatus === PaymentStatus.PAID
+          ? `Order ${order.orderNumber} archived for audit history.`
+          : `Order ${order.orderNumber} moved to archive.`
+      );
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Unable to delete order.');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleBulkArchive = async (orderIds: string[]) => {
+    const targets = (data?.orders || []).filter((o) => orderIds.includes(o.id));
+    await Promise.allSettled(
+      targets.map((ord) =>
+        archiveLiveOrder(ord.restaurantId, ord.id, true, {
+          actorName: session.user.name,
+          existingHistory: ord.history,
+        })
+      )
+    );
+    await apiFetch(`/api/admin/orders/bulk-archive${qs}`, {
+      method: 'POST',
+      body: JSON.stringify({ orderIds }),
+    }).catch(() => undefined);
+    await loadOverview();
+    setToast(`Archived ${orderIds.length} orders.`);
   };
 
   const addStaff = async (e: FormEvent) => {
@@ -544,19 +688,24 @@ export function AdminDashboard({
     onNavigate('/login');
   };
 
-  const navItems: Array<{ key: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
-    { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { key: 'orders', label: 'Orders', icon: ClipboardList },
-    { key: 'menu', label: 'Menu', icon: UtensilsCrossed },
-    { key: 'categories', label: 'Categories', icon: FolderKanban },
-    { key: 'tables', label: 'Tables', icon: LayoutGrid },
-    { key: 'staff', label: 'Staff', icon: Users },
-    { key: 'customers', label: 'Customers', icon: Users },
-    { key: 'payments', label: 'Payments', icon: CreditCard },
-    { key: 'analytics', label: 'Analytics', icon: BarChart3 },
-    { key: 'settings', label: 'Settings', icon: Settings },
-    ...(isSuperAdmin ? [{ key: 'tenants' as const, label: 'Tenants', icon: Building2 }] : []),
-  ];
+  const navItems: Array<{ key: AdminSection; label: string; icon: typeof LayoutDashboard }> = isCashier
+    ? [
+        { key: 'orders', label: 'Orders', icon: ClipboardList },
+        { key: 'payments', label: 'Payments', icon: CreditCard },
+      ]
+    : [
+        { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+        { key: 'orders', label: 'Orders', icon: ClipboardList },
+        { key: 'menu', label: 'Menu', icon: UtensilsCrossed },
+        { key: 'categories', label: 'Categories', icon: FolderKanban },
+        { key: 'tables', label: 'Tables', icon: LayoutGrid },
+        { key: 'staff', label: 'Staff', icon: Users },
+        { key: 'customers', label: 'Customers', icon: Users },
+        { key: 'payments', label: 'Payments', icon: CreditCard },
+        { key: 'analytics', label: 'Analytics', icon: BarChart3 },
+        { key: 'settings', label: 'Settings', icon: Settings },
+        ...(isSuperAdmin ? [{ key: 'tenants' as const, label: 'Tenants', icon: Building2 }] : []),
+      ];
 
   if (loading || !data) {
     return (
@@ -716,75 +865,18 @@ export function AdminDashboard({
           )}
 
           {section === 'orders' && (
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
-                  <tr>
-                    <th className="py-3 px-4 font-medium">Order</th>
-                    <th className="py-3 px-4 font-medium">Table / Source</th>
-                    <th className="py-3 px-4 font-medium">Items</th>
-                    <th className="py-3 px-4 font-medium">Status</th>
-                    <th className="py-3 px-4 font-medium text-right">Total</th>
-                    <th className="py-3 px-4 font-medium text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                  {data.orders.map((ord) => (
-                    <tr key={ord.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40">
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <p className="font-mono font-semibold tabular-nums">{ord.orderNumber}</p>
-                        <p className="text-[11px] text-zinc-500">{formatTimeAgo(ord.createdAt)}</p>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <p className="font-medium">Table {ord.tableNumber}</p>
-                        <p className="text-[11px] text-zinc-500">{ord.source}</p>
-                      </td>
-                      <td className="py-3 px-4 max-w-[260px] truncate text-zinc-600 dark:text-zinc-300">
-                        {ord.items.map((l) => `${l.quantity}× ${l.name}`).join(', ')}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <OrderStatusText status={ord.status} />
-                        <p className="text-[11px] text-zinc-500">{ord.paymentStatus}</p>
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
-                        {formatCurrency(ord.total, symbol)}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          {ord.status === OrderStatus.PENDING && (
-                            <button
-                              type="button"
-                              onClick={() => void updateOrder(ord, OrderStatus.ACCEPTED)}
-                              className="h-7 px-2.5 rounded bg-blue-600 text-white text-xs font-medium"
-                            >
-                              Accept
-                            </button>
-                          )}
-                          {ord.paymentStatus !== 'PAID' && ord.status !== OrderStatus.CANCELLED && (
-                            <button
-                              type="button"
-                              onClick={() => void captureDemoPayment(ord, PaymentMethod.UPI)}
-                              className="h-7 px-2.5 rounded bg-emerald-600 text-white text-xs font-medium"
-                            >
-                              Mark paid (UPI)
-                            </button>
-                          )}
-                          {ord.status !== OrderStatus.COMPLETED && ord.status !== OrderStatus.CANCELLED && (
-                            <button
-                              type="button"
-                              onClick={() => void updateOrder(ord, OrderStatus.COMPLETED)}
-                              className="h-7 px-2.5 rounded border border-zinc-300 dark:border-zinc-700 text-xs font-medium"
-                            >
-                              Complete
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <AdminOrdersSection
+              orders={data.orders}
+              tables={data.tables}
+              symbol={symbol}
+              userRole={session.user.role}
+              busyOrderId={busyOrderId}
+              onStatusChange={updateOrder}
+              onPaymentChange={updateOrderPaymentState}
+              onArchiveToggle={toggleArchiveOrder}
+              onDeleteOrder={handleDeleteOrder}
+              onBulkArchive={handleBulkArchive}
+            />
           )}
 
           {section === 'menu' && (
@@ -954,7 +1046,9 @@ export function AdminDashboard({
                 >
                   <option value={UserRole.WAITER}>Waiter</option>
                   <option value={UserRole.CHEF}>Chef</option>
+                  <option value={UserRole.CASHIER}>Cashier</option>
                   <option value={UserRole.RESTAURANT_ADMIN}>Admin</option>
+                  <option value={UserRole.RESTAURANT_OWNER}>Owner</option>
                 </select>
                 <input
                   type="text"

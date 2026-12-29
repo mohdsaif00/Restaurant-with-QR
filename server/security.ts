@@ -181,6 +181,45 @@ export function securityHeadersMiddleware(
   next();
 }
 
+export interface RequestWithId extends Request {
+  requestId?: string;
+}
+
+export function requestIdMiddleware(
+  req: RequestWithId,
+  res: Response,
+  next: NextFunction
+): void {
+  const incomingId = req.headers['x-request-id'];
+  const id =
+    typeof incomingId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(incomingId)
+      ? incomingId
+      : `req_${crypto.randomBytes(6).toString('hex')}`;
+  req.requestId = id;
+  res.setHeader('X-Request-Id', id);
+  next();
+}
+
+export function logEvent(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  meta: Record<string, unknown> = {}
+): void {
+  const entry = {
+    ts: new Date().toISOString(),
+    level,
+    event,
+    ...meta,
+  };
+  if (level === 'error') {
+    console.error(JSON.stringify(entry));
+  } else if (level === 'warn') {
+    console.warn(JSON.stringify(entry));
+  } else {
+    console.log(JSON.stringify(entry));
+  }
+}
+
 export interface AuthenticatedRequest extends Request {
   auth?: TokenPayload;
 }

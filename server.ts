@@ -8,6 +8,7 @@ import QRCode from 'qrcode';
 import { Server as SocketIOServer } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
 import {
+  bulkArchiveSchema,
   categorySchema,
   createOrderSchema,
   createRestaurantSchema,
@@ -15,14 +16,19 @@ import {
   feedbackSchema,
   loginSchema,
   menuItemSchema,
+  orderReasonSchema,
   restaurantSettingsSchema,
   staffSchema,
+  tablePatchSchema,
   tableSchema,
+  updateOrderPaymentSchema,
   updateOrderStatusSchema,
 } from './src/lib/validation.ts';
-import { OrderSource, UserRole } from './src/types/restaurant.ts';
+import { OrderSource, OrderStatus, UserRole } from './src/types/restaurant.ts';
 import {
   createRateLimiter,
+  logEvent,
+  requestIdMiddleware,
   requireAuth,
   requireRoles,
   revokeSessionToken,
@@ -31,13 +37,18 @@ import {
   verifyPassword,
   verifyRazorpaySignature,
   type AuthenticatedRequest,
+  type RequestWithId,
 } from './server/security.ts';
 import {
+  archiveOrder,
+  bulkArchiveOrders,
   createOrderAuthoritative,
   createRestaurant,
   createTable,
   deleteCategory,
   deleteMenuItem,
+  deleteOrderSafe,
+  deleteTable,
   findStaffByEmail,
   getAnalytics,
   getAuditLogs,
@@ -45,9 +56,11 @@ import {
   getCustomers,
   getFeedback,
   getMenuItems,
+  getOrderById,
   getOrders,
   getPayments,
   getPublicMenuByToken,
+  getPublicTableByNumber,
   getRestaurantById,
   getRestaurantBySlug,
   getRestaurants,
@@ -55,14 +68,17 @@ import {
   getTablePublicDemoList,
   getTables,
   processDemoPayment,
+  queryOrders,
   regenerateTableQrToken,
   requestTableBill,
   resetDemoDatabase,
   resetTableSession,
   submitFeedback,
   toggleRestaurantStatus,
+  updateOrderPayment,
   updateOrderStatus,
   updateRestaurantSettings,
+  updateTable,
   upsertCategory,
   upsertMenuItem,
   upsertStaffMember,
@@ -74,31 +90,61 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 
-function resolveRestaurantId(req: AuthenticatedRequest): string {
+function resolveRestaurantId(req: AuthenticatedRequest): string | null {
   const requested =
     (typeof req.query.restaurantId === 'string' && req.query.restaurantId.trim()) ||
     (typeof req.headers['x-restaurant-id'] === 'string' && req.headers['x-restaurant-id'].trim()) ||
     '';
 
-  if (req.auth?.role === UserRole.SUPER_ADMIN && requested) {
-    const rest = getRestaurantById(requested);
-    if (rest) return rest.id;
+  if (requested) {
+    if (req.auth?.role === UserRole.SUPER_ADMIN) {
+      const rest = getRestaurantById(requested);
+      return rest ? rest.id : null;
+    }
+    if (requested !== req.auth!.restaurantId) {
+      return null;
+    }
   }
   return req.auth!.restaurantId;
 }
 
-function safeError(res: express.Response, status: number, message: string): void {
-  res.status(status).json({ error: message });
+function getScopedRestaurantId(req: AuthenticatedRequest, res: express.Response): string | null {
+  const restaurantId = resolveRestaurantId(req);
+  if (!restaurantId) {
+    safeError(res, 403, 'Access denied for this restaurant.');
+    return null;
+  }
+  return restaurantId;
+}
+
+function safeError(res: express.Response, status: number, message: string, requestId?: string): void {
+  res.status(status).json(requestId ? { error: message, requestId } : { error: message });
+}
+
+function getAllowedOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) origins.add(appUrl.replace(/\/+$/, ''));
+  const extra = process.env.CORS_ORIGINS?.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean) || [];
+  for (const o of extra) origins.add(o);
+  return origins;
 }
 
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
 
+  const allowedOrigins = getAllowedOrigins();
   const server = http.createServer(app);
   const io = new SocketIOServer(server, {
     cors: {
-      origin: true,
+      origin: (origin, callback) => {
+        if (!origin || !isProduction || allowedOrigins.has(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
+      },
       credentials: false,
     },
     transports: ['websocket', 'polling'],
@@ -132,7 +178,35 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.use(requestIdMiddleware);
   app.use(securityHeadersMiddleware);
+  app.use((req: RequestWithId, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const sameOrigin = origin && (origin === `${req.protocol}://${req.get('host')}`);
+    if (origin && (sameOrigin || allowedOrigins.has(origin) || !isProduction)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Restaurant-Id, X-Request-Id');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    const startMs = Date.now();
+    res.on('finish', () => {
+      if (req.path.startsWith('/api/')) {
+        logEvent('info', 'http_request', {
+          requestId: req.requestId,
+          method: req.method,
+          path: req.path,
+          status: res.statusCode,
+          ms: Date.now() - startMs,
+        });
+      }
+    });
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   const loginLimiter = createRateLimiter({
@@ -208,6 +282,37 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.post('/api/auth/refresh', requireAuth, (req: AuthenticatedRequest, res) => {
+    const auth = req.auth!;
+    const restaurant = getRestaurantById(auth.restaurantId);
+    if (!restaurant || (restaurant.status !== 'ACTIVE' && auth.role !== UserRole.SUPER_ADMIN)) {
+      safeError(res, 403, 'Restaurant account is currently inactive.');
+      return;
+    }
+    const { token, expiresAt } = signSessionToken({
+      sub: auth.sub,
+      name: auth.name,
+      email: auth.email,
+      role: auth.role,
+      restaurantId: auth.restaurantId,
+      restaurantSlug: restaurant.slug,
+      assignedTableNumbers: auth.assignedTableNumbers,
+    });
+    res.json({
+      token,
+      expiresAt,
+      user: {
+        id: auth.sub,
+        name: auth.name,
+        email: auth.email,
+        role: auth.role,
+        restaurantId: auth.restaurantId,
+        restaurantSlug: restaurant.slug,
+        assignedTableNumbers: auth.assignedTableNumbers,
+      },
+    });
+  });
+
   app.post('/api/auth/logout', requireAuth, (req, res) => {
     const header = req.headers.authorization || '';
     const token = header.slice('Bearer '.length).trim();
@@ -251,6 +356,26 @@ async function startServer(): Promise<void> {
     const data = getPublicMenuByToken(slug, tableToken);
     if (!data) {
       safeError(res, 404, 'This table QR code is invalid or has been revoked.');
+      return;
+    }
+    res.json(data);
+  });
+
+  app.get('/api/public/menu-by-number/:slug/:tableNumber', publicLimiter, (req, res) => {
+    const { slug, tableNumber } = req.params;
+    const num = Number(tableNumber);
+    if (!/^[a-z0-9-]{2,80}$/.test(slug) || !Number.isInteger(num) || num < 1 || num > 999) {
+      safeError(res, 400, 'Invalid restaurant or table number.');
+      return;
+    }
+    const table = getPublicTableByNumber(slug, num);
+    if (!table) {
+      safeError(res, 404, `Table ${num} was not found for this restaurant.`);
+      return;
+    }
+    const data = getPublicMenuByToken(slug, table.qrToken);
+    if (!data) {
+      safeError(res, 404, 'Menu is currently unavailable.');
       return;
     }
     res.json(data);
@@ -317,132 +442,349 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // --- WAITER & KITCHEN OPERATIONS ---
-  app.get(
-    '/api/ops/bootstrap',
-    requireAuth,
-    requireRoles(UserRole.WAITER, UserRole.CHEF, UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN),
-    (req: AuthenticatedRequest, res) => {
-      const restaurantId = resolveRestaurantId(req);
-      const restaurant = getRestaurantById(restaurantId);
-      if (!restaurant) {
-        safeError(res, 404, 'Restaurant not found.');
-        return;
-      }
-      res.json({
-        restaurant,
-        categories: getCategories(restaurantId),
-        items: getMenuItems(restaurantId),
-        tables: getTables(restaurantId),
-        orders: getOrders(restaurantId),
-      });
-    }
+  // --- ROLE GROUPS ---
+  const opsBootstrapRoles = requireRoles(
+    UserRole.WAITER,
+    UserRole.CHEF,
+    UserRole.CASHIER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+  const waiterRoles = requireRoles(
+    UserRole.WAITER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+  const kitchenRoles = requireRoles(
+    UserRole.CHEF,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+  const statusRoles = requireRoles(
+    UserRole.CHEF,
+    UserRole.WAITER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+  const paymentRoles = requireRoles(
+    UserRole.CASHIER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+  const adminOnly = requireRoles(
+    UserRole.RESTAURANT_OWNER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.SUPER_ADMIN
   );
 
-  app.post(
-    '/api/ops/orders',
-    requireAuth,
-    requireRoles(UserRole.WAITER, UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN),
-    (req: AuthenticatedRequest, res) => {
-      const parsed = createOrderSchema.safeParse({
-        ...req.body,
+  // --- WAITER, CASHIER & KITCHEN OPERATIONS ---
+  app.get('/api/ops/bootstrap', requireAuth, opsBootstrapRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    res.json({
+      restaurant,
+      categories: getCategories(restaurantId),
+      items: getMenuItems(restaurantId),
+      tables: getTables(restaurantId),
+      orders: getOrders(restaurantId),
+    });
+  });
+
+  app.get('/api/orders', requireAuth, opsBootstrapRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const tableNumRaw = req.query.tableNumber ? Number(req.query.tableNumber) : undefined;
+    const archivedRaw = String(req.query.archived || 'exclude');
+    const archived =
+      archivedRaw === 'only' || archivedRaw === 'include' ? archivedRaw : 'exclude';
+    const result = queryOrders(restaurantId, {
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      tableNumber: tableNumRaw && Number.isInteger(tableNumRaw) ? tableNumRaw : undefined,
+      paymentMethod:
+        typeof req.query.paymentMethod === 'string' ? req.query.paymentMethod : undefined,
+      date: typeof req.query.date === 'string' ? req.query.date : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      archived,
+      page: req.query.page ? Number(req.query.page) : 1,
+      pageSize: req.query.pageSize ? Number(req.query.pageSize) : 50,
+    });
+    res.json(result);
+  });
+
+  app.get('/api/orders/:orderId', requireAuth, opsBootstrapRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const order = getOrderById(restaurantId, req.params.orderId);
+    if (!order) {
+      safeError(res, 404, 'Order not found.');
+      return;
+    }
+    res.json({ order });
+  });
+
+  app.get('/api/kitchen/orders', requireAuth, kitchenRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const orders = getOrders(restaurantId).filter((o) => !o.archived);
+    res.json({ orders });
+  });
+
+  const handleOrderStatusPatch = (req: AuthenticatedRequest, res: express.Response) => {
+    const parsed = updateOrderStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, 'Invalid status value.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    try {
+      const { order, table } = updateOrderStatus(
+        restaurantId,
+        req.params.orderId,
+        parsed.data.status,
+        req.auth!.name,
+        req.auth!.role,
+        parsed.data.reason
+      );
+      io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', order);
+      if (table) {
+        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', table);
+        io.to(`table:${table.qrToken}`).emit('order:status_changed', order);
+      }
+      res.json({ order, table });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Status update failed.');
+    }
+  };
+
+  app.post('/api/ops/orders', requireAuth, waiterRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = createOrderSchema.safeParse({
+      ...req.body,
+      source: OrderSource.WAITER,
+    });
+    if (!parsed.success) {
+      safeError(res, 400, 'Please review the selected items and try again.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant || restaurant.slug !== parsed.data.restaurantSlug) {
+      safeError(res, 403, 'Access denied for this restaurant.');
+      return;
+    }
+    try {
+      const result = createOrderAuthoritative({
+        ...parsed.data,
         source: OrderSource.WAITER,
+        createdBy: req.auth!.name,
       });
-      if (!parsed.success) {
-        safeError(res, 400, 'Please review the selected items and try again.');
-        return;
+      if (!result.duplicate) {
+        io.to(`kitchen:${result.restaurant.slug}`).emit('order:created', result.order);
+        io.to(`restaurant:${result.restaurant.slug}`).emit('table:updated', result.table);
+        io.to(`table:${result.table.qrToken}`).emit('order:created', result.order);
       }
-      const restaurantId = resolveRestaurantId(req);
-      const restaurant = getRestaurantById(restaurantId);
-      if (!restaurant || restaurant.slug !== parsed.data.restaurantSlug) {
-        safeError(res, 403, 'Access denied for this restaurant.');
-        return;
-      }
-      try {
-        const result = createOrderAuthoritative({
-          ...parsed.data,
-          source: OrderSource.WAITER,
-          createdBy: req.auth!.name,
-        });
-        if (!result.duplicate) {
-          io.to(`kitchen:${result.restaurant.slug}`).emit('order:created', result.order);
-          io.to(`restaurant:${result.restaurant.slug}`).emit('table:updated', result.table);
-          io.to(`table:${result.table.qrToken}`).emit('order:created', result.order);
-        }
-        res.status(result.duplicate ? 200 : 201).json({ order: result.order });
-      } catch (error) {
-        safeError(res, 400, error instanceof Error ? error.message : 'Unable to submit order.');
-      }
+      res.status(result.duplicate ? 200 : 201).json({ order: result.order });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to submit order.');
     }
-  );
+  });
 
-  app.patch(
-    '/api/ops/orders/:orderId/status',
-    requireAuth,
-    requireRoles(UserRole.CHEF, UserRole.WAITER, UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN),
-    (req: AuthenticatedRequest, res) => {
-      const parsed = updateOrderStatusSchema.safeParse(req.body);
-      if (!parsed.success) {
-        safeError(res, 400, 'Invalid status value.');
-        return;
-      }
-      const restaurantId = resolveRestaurantId(req);
-      const restaurant = getRestaurantById(restaurantId);
-      if (!restaurant) {
-        safeError(res, 404, 'Restaurant not found.');
-        return;
-      }
-      try {
-        const { order, table } = updateOrderStatus(
-          restaurantId,
-          req.params.orderId,
-          parsed.data.status,
-          req.auth!.name,
-          req.auth!.role
-        );
-        io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', order);
-        if (table) {
-          io.to(`restaurant:${restaurant.slug}`).emit('table:updated', table);
-          io.to(`table:${table.qrToken}`).emit('order:status_changed', order);
-        }
-        res.json({ order, table });
-      } catch (error) {
-        safeError(res, 400, error instanceof Error ? error.message : 'Status update failed.');
-      }
-    }
-  );
+  app.patch('/api/ops/orders/:orderId/status', requireAuth, statusRoles, handleOrderStatusPatch);
+  app.patch('/api/kitchen/orders/:orderId/status', requireAuth, kitchenRoles, handleOrderStatusPatch);
 
-  app.post(
-    '/api/ops/tables/:tableId/request-bill',
-    requireAuth,
-    requireRoles(UserRole.WAITER, UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN),
-    (req: AuthenticatedRequest, res) => {
-      const restaurantId = resolveRestaurantId(req);
-      const restaurant = getRestaurantById(restaurantId);
-      const table = getTables(restaurantId).find((t) => t.id === req.params.tableId);
-      if (!restaurant || !table) {
-        safeError(res, 404, 'Table not found.');
-        return;
-      }
-      const result = requestTableBill(restaurant.slug, table.qrToken);
-      if (result) {
-        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', result.table);
-        io.to(`restaurant:${restaurant.slug}`).emit('bill:requested', {
-          tableId: result.table.id,
-          tableNumber: result.table.number,
-          tableLabel: result.table.label,
-          at: new Date().toISOString(),
-        });
-      }
-      res.json({ ok: true, table: result?.table });
+  app.post('/api/ops/orders/:orderId/reject', requireAuth, kitchenRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = orderReasonSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      safeError(res, 400, 'Invalid rejection reason.');
+      return;
     }
-  );
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    try {
+      const { order, table } = updateOrderStatus(
+        restaurantId,
+        req.params.orderId,
+        OrderStatus.REJECTED,
+        req.auth!.name,
+        req.auth!.role,
+        parsed.data.reason
+      );
+      io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', order);
+      if (table) {
+        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', table);
+        io.to(`table:${table.qrToken}`).emit('order:status_changed', order);
+      }
+      res.json({ order, table });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to reject order.');
+    }
+  });
+
+  app.post('/api/ops/orders/:orderId/cancel', requireAuth, waiterRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = orderReasonSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      safeError(res, 400, 'Invalid cancellation reason.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    try {
+      const { order, table } = updateOrderStatus(
+        restaurantId,
+        req.params.orderId,
+        OrderStatus.CANCELLED,
+        req.auth!.name,
+        req.auth!.role,
+        parsed.data.reason
+      );
+      io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', order);
+      if (table) {
+        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', table);
+        io.to(`table:${table.qrToken}`).emit('order:status_changed', order);
+      }
+      res.json({ order, table });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to cancel order.');
+    }
+  });
+
+  app.patch('/api/ops/orders/:orderId/payment', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = updateOrderPaymentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, 'Invalid payment update payload.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    try {
+      const result = updateOrderPayment(
+        restaurantId,
+        req.params.orderId,
+        parsed.data,
+        req.auth!.name,
+        req.auth!.role
+      );
+      io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', result.order);
+      res.json(result);
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to update payment.');
+    }
+  });
+
+  app.post('/api/ops/orders/:orderId/archive', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    if (!restaurant) {
+      safeError(res, 404, 'Restaurant not found.');
+      return;
+    }
+    const archived = req.body?.archived !== false;
+    try {
+      const order = archiveOrder(
+        restaurantId,
+        req.params.orderId,
+        archived,
+        req.auth!.name,
+        req.auth!.role
+      );
+      io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', order);
+      res.json({ order });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to archive order.');
+    }
+  });
+
+  app.post('/api/ops/tables/:tableId/request-bill', requireAuth, waiterRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const restaurant = getRestaurantById(restaurantId);
+    const table = getTables(restaurantId).find((t) => t.id === req.params.tableId);
+    if (!restaurant || !table) {
+      safeError(res, 404, 'Table not found.');
+      return;
+    }
+    const result = requestTableBill(restaurant.slug, table.qrToken);
+    if (result) {
+      io.to(`restaurant:${restaurant.slug}`).emit('table:updated', result.table);
+      io.to(`restaurant:${restaurant.slug}`).emit('bill:requested', {
+        tableId: result.table.id,
+        tableNumber: result.table.number,
+        tableLabel: result.table.label,
+        at: new Date().toISOString(),
+      });
+    }
+    res.json({ ok: true, table: result?.table });
+  });
+
+  // --- ANALYTICS ---
+  app.get('/api/analytics/overview', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    res.json({ analytics: getAnalytics(restaurantId) });
+  });
+
+  app.get('/api/analytics/sales', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const analytics = getAnalytics(restaurantId);
+    res.json({
+      totalRevenue: analytics.totalRevenue,
+      averageOrderValue: analytics.averageOrderValue,
+      dailySales: analytics.dailySales,
+      categorySales: analytics.categorySales,
+      paymentBreakdown: analytics.paymentBreakdown,
+    });
+  });
+
+  app.get('/api/analytics/orders', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const analytics = getAnalytics(restaurantId);
+    res.json({
+      todaysOrders: analytics.todaysOrders,
+      pendingOrders: analytics.pendingOrders,
+      completedOrders: analytics.completedOrders,
+      sourceBreakdown: analytics.sourceBreakdown,
+      topItems: analytics.topItems,
+    });
+  });
 
   // --- ADMIN DASHBOARD ---
-  const adminOnly = requireRoles(UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN);
-
-  app.get('/api/admin/overview', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
-    const restaurantId = resolveRestaurantId(req);
+  app.get('/api/admin/overview', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     const restaurant = getRestaurantById(restaurantId);
     if (!restaurant) {
       safeError(res, 404, 'Restaurant not found.');
@@ -470,8 +812,9 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Please fill in all required menu item fields correctly.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
-      const restaurantId = resolveRestaurantId(req);
       const item = upsertMenuItem(restaurantId, parsed.data, req.auth!.name, req.auth!.role);
       const restaurant = getRestaurantById(restaurantId);
       if (restaurant) io.to(`restaurant:${restaurant.slug}`).emit('menu:updated', item);
@@ -487,8 +830,9 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Invalid menu item payload.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
-      const restaurantId = resolveRestaurantId(req);
       const item = upsertMenuItem(
         restaurantId,
         parsed.data,
@@ -505,8 +849,9 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/admin/menu-items/:itemId', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
-      const restaurantId = resolveRestaurantId(req);
       deleteMenuItem(restaurantId, req.params.itemId, req.auth!.name, req.auth!.role);
       res.json({ ok: true });
     } catch (error) {
@@ -520,9 +865,11 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Invalid category details.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       const category = upsertCategory(
-        resolveRestaurantId(req),
+        restaurantId,
         parsed.data,
         req.auth!.name,
         req.auth!.role
@@ -534,9 +881,11 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/admin/categories/:categoryId', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       deleteCategory(
-        resolveRestaurantId(req),
+        restaurantId,
         req.params.categoryId,
         req.auth!.name,
         req.auth!.role
@@ -547,15 +896,52 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/admin/orders/bulk-archive', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const parsed = bulkArchiveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, 'Please select at least one order to archive.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const result = bulkArchiveOrders(
+      restaurantId,
+      parsed.data.orderIds,
+      req.auth!.name,
+      req.auth!.role
+    );
+    res.json(result);
+  });
+
+  app.delete('/api/admin/orders/:orderId', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      const result = deleteOrderSafe(
+        restaurantId,
+        req.params.orderId,
+        req.auth!.name,
+        req.auth!.role
+      );
+      const restaurant = getRestaurantById(restaurantId);
+      if (restaurant) io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', result.order);
+      res.json(result);
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to delete order.');
+    }
+  });
+
   app.post('/api/admin/tables', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
     const parsed = tableSchema.safeParse(req.body);
     if (!parsed.success) {
       safeError(res, 400, 'Invalid table details.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       const table = createTable(
-        resolveRestaurantId(req),
+        restaurantId,
         parsed.data,
         req.auth!.name,
         req.auth!.role
@@ -566,13 +952,47 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.patch('/api/admin/tables/:tableId', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const parsed = tablePatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, 'Invalid table update details.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      const table = updateTable(
+        restaurantId,
+        req.params.tableId,
+        parsed.data,
+        req.auth!.name,
+        req.auth!.role
+      );
+      res.json({ table });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to update table.');
+    }
+  });
+
+  app.delete('/api/admin/tables/:tableId', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      deleteTable(restaurantId, req.params.tableId, req.auth!.name, req.auth!.role);
+      res.json({ ok: true });
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to delete table.');
+    }
+  });
+
   app.post(
     '/api/admin/tables/:tableId/rotate-qr',
     requireAuth,
     adminOnly,
     (req: AuthenticatedRequest, res) => {
+      const restaurantId = getScopedRestaurantId(req, res);
+      if (!restaurantId) return;
       try {
-        const restaurantId = resolveRestaurantId(req);
         const table = regenerateTableQrToken(
           restaurantId,
           req.params.tableId,
@@ -591,8 +1011,9 @@ async function startServer(): Promise<void> {
     requireAuth,
     adminOnly,
     (req: AuthenticatedRequest, res) => {
+      const restaurantId = getScopedRestaurantId(req, res);
+      if (!restaurantId) return;
       try {
-        const restaurantId = resolveRestaurantId(req);
         const table = resetTableSession(
           restaurantId,
           req.params.tableId,
@@ -609,7 +1030,8 @@ async function startServer(): Promise<void> {
   );
 
   app.get('/api/admin/tables/:tableId/qr', requireAuth, adminOnly, async (req: AuthenticatedRequest, res) => {
-    const restaurantId = resolveRestaurantId(req);
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     const restaurant = getRestaurantById(restaurantId);
     const table = getTables(restaurantId).find((t) => t.id === req.params.tableId);
     if (!restaurant || !table) {
@@ -626,14 +1048,15 @@ async function startServer(): Promise<void> {
     res.json({ url: targetUrl, dataUrl, table });
   });
 
-  app.post('/api/admin/payments/demo', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+  app.post('/api/admin/payments/demo', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
     const parsed = demoPaymentSchema.safeParse(req.body);
     if (!parsed.success) {
       safeError(res, 400, 'Invalid payment details.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
-      const restaurantId = resolveRestaurantId(req);
       const result = processDemoPayment(
         restaurantId,
         parsed.data.orderId,
@@ -684,9 +1107,11 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Invalid staff account details.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       const member = upsertStaffMember(
-        resolveRestaurantId(req),
+        restaurantId,
         parsed.data,
         req.auth!.name,
         req.auth!.role
@@ -703,9 +1128,11 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Invalid staff update details.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       const member = upsertStaffMember(
-        resolveRestaurantId(req),
+        restaurantId,
         parsed.data,
         req.auth!.name,
         req.auth!.role,
@@ -723,9 +1150,11 @@ async function startServer(): Promise<void> {
       safeError(res, 400, 'Please verify all restaurant settings fields.');
       return;
     }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
     try {
       const restaurant = updateRestaurantSettings(
-        resolveRestaurantId(req),
+        restaurantId,
         parsed.data,
         req.auth!.name,
         req.auth!.role
@@ -824,9 +1253,22 @@ async function startServer(): Promise<void> {
     });
   }
 
+  // Global Express error handler (prevents leaking stack traces to clients)
+  app.use((err: unknown, req: RequestWithId, res: express.Response, _next: express.NextFunction) => {
+    logEvent('error', 'unhandled_error', {
+      requestId: req.requestId,
+      method: req.method,
+      path: req.path,
+      message: err instanceof Error ? err.message : 'Unknown error',
+    });
+    if (!res.headersSent) {
+      safeError(res, 500, 'An unexpected server error occurred.', req.requestId);
+    }
+  });
+
   const port = Number(process.env.PORT || 3000);
   server.listen(port, '0.0.0.0', () => {
-    console.log(`Restaurant OS server listening on http://localhost:${port}`);
+    logEvent('info', 'server_started', { port, mode: isProduction ? 'production' : 'development' });
   });
 }
 

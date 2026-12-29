@@ -1,6 +1,8 @@
 export enum UserRole {
   SUPER_ADMIN = 'SUPER_ADMIN',
+  RESTAURANT_OWNER = 'RESTAURANT_OWNER',
   RESTAURANT_ADMIN = 'RESTAURANT_ADMIN',
+  CASHIER = 'CASHIER',
   WAITER = 'WAITER',
   CHEF = 'CHEF',
   CUSTOMER = 'CUSTOMER',
@@ -13,12 +15,15 @@ export enum OrderStatus {
   READY = 'READY',
   SERVED = 'SERVED',
   COMPLETED = 'COMPLETED',
+  REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
 }
 
 export enum PaymentStatus {
   UNPAID = 'UNPAID',
+  PENDING = 'PENDING',
   PAID = 'PAID',
+  FAILED = 'FAILED',
   REFUNDED = 'REFUNDED',
 }
 
@@ -26,6 +31,7 @@ export enum PaymentMethod {
   CASH = 'CASH',
   UPI = 'UPI',
   ONLINE = 'ONLINE',
+  CARD = 'CARD',
   RAZORPAY_TEST = 'RAZORPAY_TEST',
 }
 
@@ -127,6 +133,8 @@ export interface Order {
   id: string;
   restaurantId: string;
   orderNumber: string;
+  sequenceNumber?: number;
+  businessDate?: string;
   tableId: string;
   tableNumber: number;
   tableLabel: string;
@@ -140,7 +148,14 @@ export interface Order {
   total: number;
   status: OrderStatus;
   paymentStatus: PaymentStatus;
+  paymentMethod?: PaymentMethod;
+  paymentReference?: string;
   specialInstructions?: string;
+  rejectedReason?: string;
+  cancelledReason?: string;
+  archived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
   idempotencyKey?: string;
   history: OrderStatusHistoryEntry[];
   createdAt: string;
@@ -249,14 +264,21 @@ export interface AnalyticsSummary {
 }
 
 export const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  [OrderStatus.PENDING]: [OrderStatus.ACCEPTED, OrderStatus.CANCELLED],
+  [OrderStatus.PENDING]: [OrderStatus.ACCEPTED, OrderStatus.REJECTED, OrderStatus.CANCELLED],
   [OrderStatus.ACCEPTED]: [OrderStatus.PREPARING, OrderStatus.CANCELLED],
   [OrderStatus.PREPARING]: [OrderStatus.READY, OrderStatus.CANCELLED],
-  [OrderStatus.READY]: [OrderStatus.SERVED, OrderStatus.COMPLETED],
+  [OrderStatus.READY]: [OrderStatus.SERVED, OrderStatus.COMPLETED, OrderStatus.CANCELLED],
   [OrderStatus.SERVED]: [OrderStatus.COMPLETED],
   [OrderStatus.COMPLETED]: [],
+  [OrderStatus.REJECTED]: [],
   [OrderStatus.CANCELLED]: [],
 };
+
+export const TERMINAL_ORDER_STATUSES: OrderStatus[] = [
+  OrderStatus.COMPLETED,
+  OrderStatus.REJECTED,
+  OrderStatus.CANCELLED,
+];
 
 export function formatCurrency(amount: number, symbol = '₹'): string {
   return `${symbol}${Number(amount || 0).toLocaleString('en-IN', {

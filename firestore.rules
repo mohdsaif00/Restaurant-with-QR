@@ -10,6 +10,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidDateKey(key) {
+      return key is string && key.size() == 10 && key.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -104,8 +108,8 @@ service cloud.firestore {
         data.tableId is string && data.tableId.size() <= 128 &&
         data.tableNumber is number && data.tableNumber >= 1 && data.tableNumber <= 500 &&
         data.source in ['QR', 'WAITER'] &&
-        data.status in ['PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'CANCELLED'] &&
-        data.paymentStatus in ['UNPAID', 'PAID', 'REFUNDED'] &&
+        data.status in ['PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'REJECTED', 'CANCELLED'] &&
+        data.paymentStatus in ['UNPAID', 'PENDING', 'PAID', 'FAILED', 'REFUNDED'] &&
         data.subtotal is number && data.subtotal >= 0 &&
         data.tax is number && data.tax >= 0 &&
         data.total is number && data.total >= 0 &&
@@ -114,12 +118,14 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // Zero-PII live order document synced across QR guests, Chef Display, and Waiters.
+    // Zero-PII live order document synced across QR guests, Chef Display, Waiters, Cashiers, and Admins.
     function isValidLiveOrder(data, restaurantId) {
       return data.keys().hasAll(['restaurantId', 'orderNumber', 'tableId', 'tableNumber', 'tableLabel', 'source', 'items', 'subtotal', 'tax', 'discount', 'total', 'status', 'paymentStatus', 'createdAtMs', 'updatedAtMs']) &&
-        data.keys().hasOnly(['restaurantId', 'orderNumber', 'tableId', 'tableNumber', 'tableLabel', 'source', 'items', 'subtotal', 'tax', 'discount', 'total', 'status', 'paymentStatus', 'specialInstructions', 'createdAtMs', 'updatedAtMs']) &&
+        data.keys().hasOnly(['restaurantId', 'orderNumber', 'sequenceNumber', 'businessDate', 'tableId', 'tableNumber', 'tableLabel', 'source', 'items', 'subtotal', 'tax', 'discount', 'total', 'status', 'paymentStatus', 'paymentMethod', 'paymentReference', 'specialInstructions', 'rejectedReason', 'cancelledReason', 'archived', 'archivedAtMs', 'idempotencyKey', 'statusHistory', 'createdAtMs', 'updatedAtMs']) &&
         data.restaurantId == restaurantId &&
         data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 40 &&
+        (!('sequenceNumber' in data) || (data.sequenceNumber is number && data.sequenceNumber >= 1001 && data.sequenceNumber <= 9999999)) &&
+        (!('businessDate' in data) || isValidDateKey(data.businessDate)) &&
         data.tableId is string && data.tableId.size() >= 1 && data.tableId.size() <= 128 &&
         data.tableNumber is number && data.tableNumber >= 1 && data.tableNumber <= 500 &&
         data.tableLabel is string && data.tableLabel.size() >= 1 && data.tableLabel.size() <= 60 &&
@@ -129,11 +135,38 @@ service cloud.firestore {
         data.tax is number && data.tax >= 0 && data.tax <= 500000 &&
         data.discount is number && data.discount >= 0 && data.discount <= 1000000 &&
         data.total is number && data.total >= 0 && data.total <= 1500000 &&
-        data.status in ['PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'CANCELLED'] &&
-        data.paymentStatus in ['UNPAID', 'PAID', 'REFUNDED'] &&
+        data.status in ['PENDING', 'ACCEPTED', 'PREPARING', 'READY', 'SERVED', 'COMPLETED', 'REJECTED', 'CANCELLED'] &&
+        data.paymentStatus in ['UNPAID', 'PENDING', 'PAID', 'FAILED', 'REFUNDED'] &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['CASH', 'UPI', 'ONLINE', 'CARD', 'RAZORPAY_TEST']) &&
+        (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 128)) &&
         (!('specialInstructions' in data) || (data.specialInstructions is string && data.specialInstructions.size() <= 400)) &&
+        (!('rejectedReason' in data) || (data.rejectedReason is string && data.rejectedReason.size() <= 300)) &&
+        (!('cancelledReason' in data) || (data.cancelledReason is string && data.cancelledReason.size() <= 300)) &&
+        (!('archived' in data) || data.archived is bool) &&
+        (!('archivedAtMs' in data) || (data.archivedAtMs is number && data.archivedAtMs >= 0)) &&
+        (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() >= 6 && data.idempotencyKey.size() <= 128)) &&
+        (!('statusHistory' in data) || (data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 30 && data.statusHistory[0] is map)) &&
         data.createdAtMs is number && data.createdAtMs > 0 &&
         data.updatedAtMs is number && data.updatedAtMs > 0;
+    }
+
+    function isValidDailySequence(data, restaurantId, dateKey) {
+      return data.keys().hasAll(['restaurantId', 'businessDate', 'lastSeq', 'updatedAtMs']) &&
+        data.keys().hasOnly(['restaurantId', 'businessDate', 'lastSeq', 'updatedAtMs']) &&
+        data.restaurantId == restaurantId &&
+        data.businessDate == dateKey &&
+        isValidDateKey(dateKey) &&
+        data.lastSeq is number && data.lastSeq >= 1001 && data.lastSeq <= 9999999 &&
+        data.updatedAtMs is number && data.updatedAtMs > 0;
+    }
+
+    function isValidIdempotency(data, restaurantId) {
+      return data.keys().hasAll(['restaurantId', 'orderId', 'orderNumber', 'createdAtMs']) &&
+        data.keys().hasOnly(['restaurantId', 'orderId', 'orderNumber', 'createdAtMs']) &&
+        data.restaurantId == restaurantId &&
+        isValidId(data.orderId) &&
+        data.orderNumber is string && data.orderNumber.size() >= 1 && data.orderNumber.size() <= 40 &&
+        data.createdAtMs is number && data.createdAtMs > 0;
     }
 
     function isValidPayment(data, restaurantId) {
@@ -141,7 +174,7 @@ service cloud.firestore {
         data.keys().hasOnly(['restaurantId', 'orderId', 'method', 'amount', 'status', 'idempotencyKey', 'reference', 'createdAt']) &&
         data.restaurantId == restaurantId &&
         data.orderId is string && data.orderId.size() <= 128 &&
-        data.method in ['CASH', 'UPI', 'ONLINE', 'RAZORPAY_TEST'] &&
+        data.method in ['CASH', 'UPI', 'ONLINE', 'CARD', 'RAZORPAY_TEST'] &&
         data.amount is number && data.amount >= 0 &&
         data.status in ['PENDING', 'CAPTURED', 'FAILED'] &&
         data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128 &&
@@ -218,7 +251,7 @@ service cloud.firestore {
         allow get: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && (isAdmin() || isRestaurantOwner(restaurantId) || resource.data.ownerId == request.auth.uid);
         allow list: if isVerified() && resource.data.restaurantId == restaurantId && (isAdmin() || isRestaurantOwner(restaurantId) || resource.data.ownerId == request.auth.uid);
         allow create: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && isValidOrder(incoming(), restaurantId) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/restaurants/$(restaurantId));
-        allow update: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && isValidOrder(incoming(), restaurantId) && (isAdmin() || isRestaurantOwner(restaurantId)) && !(existing().status in ['COMPLETED', 'CANCELLED']) && incoming().restaurantId == existing().restaurantId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt']);
+        allow update: if isVerified() && isValidId(restaurantId) && isValidId(orderId) && isValidOrder(incoming(), restaurantId) && (isAdmin() || isRestaurantOwner(restaurantId)) && !(existing().status in ['COMPLETED', 'REJECTED', 'CANCELLED']) && incoming().restaurantId == existing().restaurantId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt']);
         allow delete: if isAdmin() && isValidId(restaurantId) && isValidId(orderId);
       }
 
@@ -227,8 +260,43 @@ service cloud.firestore {
         allow get: if isValidId(restaurantId) && isValidId(orderId);
         allow list: if resource.data.restaurantId == restaurantId;
         allow create: if isValidId(restaurantId) && isValidId(orderId) && isValidLiveOrder(incoming(), restaurantId) && incoming().status == 'PENDING' && incoming().paymentStatus == 'UNPAID';
-        allow update: if isValidId(restaurantId) && isValidId(orderId) && isValidLiveOrder(incoming(), restaurantId) && incoming().restaurantId == existing().restaurantId && incoming().createdAtMs == existing().createdAtMs && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAtMs']);
+        allow update: if isValidId(restaurantId) && isValidId(orderId) && isValidLiveOrder(incoming(), restaurantId) &&
+          incoming().restaurantId == existing().restaurantId &&
+          incoming().orderNumber == existing().orderNumber &&
+          incoming().tableId == existing().tableId &&
+          incoming().tableNumber == existing().tableNumber &&
+          incoming().createdAtMs == existing().createdAtMs && (
+            // Action: Order status transition & activity history
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectedReason', 'cancelledReason', 'statusHistory', 'updatedAtMs']) ||
+            // Action: Payment update (method/status/reference)
+            incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentMethod', 'paymentReference', 'statusHistory', 'updatedAtMs']) ||
+            // Action: Combined status + payment update
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paymentMethod', 'paymentReference', 'rejectedReason', 'cancelledReason', 'statusHistory', 'updatedAtMs']) ||
+            // Action: Soft archive / restore
+            incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'archivedAtMs', 'statusHistory', 'updatedAtMs'])
+          );
         allow delete: if isAdmin() && isValidId(restaurantId) && isValidId(orderId);
+      }
+
+      // Atomic daily sequential order counter per restaurant (strictly monotonic +1 increments).
+      match /sequences/{dateKey} {
+        allow get: if isValidId(restaurantId) && isValidDateKey(dateKey);
+        allow list: if false;
+        allow create: if isValidId(restaurantId) && isValidDateKey(dateKey) && isValidDailySequence(incoming(), restaurantId, dateKey) && incoming().lastSeq == 1001;
+        allow update: if isValidId(restaurantId) && isValidDateKey(dateKey) && isValidDailySequence(incoming(), restaurantId, dateKey) &&
+          incoming().restaurantId == existing().restaurantId &&
+          incoming().businessDate == existing().businessDate &&
+          incoming().lastSeq == existing().lastSeq + 1 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastSeq', 'updatedAtMs']);
+        allow delete: if false;
+      }
+
+      // Immutable idempotency lock documents preventing duplicate orders on retries/double-clicks.
+      match /idempotency/{keyHash} {
+        allow get: if isValidId(restaurantId) && isValidId(keyHash);
+        allow list: if false;
+        allow create: if isValidId(restaurantId) && isValidId(keyHash) && isValidIdempotency(incoming(), restaurantId);
+        allow update, delete: if false;
       }
 
       match /payments/{paymentId} {

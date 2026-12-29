@@ -106,13 +106,28 @@ export default function App() {
       return <StandaloneMenuPage restaurantSlug={safeSlug} />;
     }
 
-    // Public QR Menu route: /menu/:slug/:tableToken or /?menu=:slug&table=:tableToken
+    // Public QR Menu route: /menu/:slug/:tableToken or /menu/:slug?table=N or /?menu=:slug&table=:tableToken
     const menuMatch = pathname.match(/^\/menu\/([a-z0-9-]+)\/([a-zA-Z0-9_-]+)\/?$/);
     if (menuMatch) {
       return (
         <CustomerMenuView
           restaurantSlug={menuMatch[1]}
           tableToken={menuMatch[2]}
+          tableLocked
+          onNavigate={navigate}
+        />
+      );
+    }
+
+    const menuSlugMatch = pathname.match(/^\/menu\/([a-z0-9-]+)\/?$/);
+    if (menuSlugMatch) {
+      const qTableRaw = params.get('table');
+      const tableNumber = qTableRaw && /^\d{1,3}$/.test(qTableRaw) ? Number(qTableRaw) : undefined;
+      return (
+        <CustomerMenuView
+          restaurantSlug={menuSlugMatch[1]}
+          tableNumber={tableNumber}
+          tableLocked={Boolean(tableNumber)}
           onNavigate={navigate}
         />
       );
@@ -121,16 +136,27 @@ export default function App() {
     const qMenu = params.get('menu');
     const qTable = params.get('table');
     if (qMenu && /^[a-z0-9-]+$/.test(qMenu)) {
-      const safeTable =
-        qTable && /^[a-zA-Z0-9_-]+$/.test(qTable)
-          ? qTable
-          : qMenu === 'bombay-bistro'
-          ? 'bb_t1_4xK9pM2vR7qN'
-          : 'sg_t1_9kF2mQ7pX4vR';
+      if (qTable && /^\d{1,3}$/.test(qTable)) {
+        return (
+          <CustomerMenuView
+            restaurantSlug={qMenu}
+            tableNumber={Number(qTable)}
+            tableLocked
+            onNavigate={navigate}
+          />
+        );
+      }
+      const hasToken = Boolean(qTable && /^[a-zA-Z0-9_-]+$/.test(qTable));
+      const safeTable = hasToken
+        ? (qTable as string)
+        : qMenu === 'bombay-bistro'
+        ? 'bb_t1_4xK9pM2vR7qN'
+        : 'sg_t1_9kF2mQ7pX4vR';
       return (
         <CustomerMenuView
           restaurantSlug={qMenu}
           tableToken={safeTable}
+          tableLocked={hasToken}
           onNavigate={navigate}
         />
       );
@@ -145,6 +171,7 @@ export default function App() {
       if (
         ![
           UserRole.WAITER,
+          UserRole.RESTAURANT_OWNER,
           UserRole.RESTAURANT_ADMIN,
           UserRole.SUPER_ADMIN,
         ].includes(session.user.role)
@@ -164,6 +191,7 @@ export default function App() {
       if (
         ![
           UserRole.CHEF,
+          UserRole.RESTAURANT_OWNER,
           UserRole.RESTAURANT_ADMIN,
           UserRole.SUPER_ADMIN,
         ].includes(session.user.role)
@@ -181,11 +209,16 @@ export default function App() {
     if (pathname.startsWith('/admin')) {
       if (!session) return <LoginView onNavigate={navigate} redirectTo="/admin" />;
       if (
-        ![UserRole.RESTAURANT_ADMIN, UserRole.SUPER_ADMIN].includes(session.user.role)
+        ![
+          UserRole.CASHIER,
+          UserRole.RESTAURANT_OWNER,
+          UserRole.RESTAURANT_ADMIN,
+          UserRole.SUPER_ADMIN,
+        ].includes(session.user.role)
       ) {
         return (
           <AccessDenied
-            message="Admin dashboards require Restaurant Admin or Super Admin permissions."
+            message="Admin dashboards require Cashier, Restaurant Admin, Owner, or Super Admin permissions."
             onNavigate={navigate}
           />
         );

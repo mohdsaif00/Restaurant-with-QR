@@ -134,11 +134,13 @@
     },
     "LiveOrder": {
       "title": "LiveOrder",
-      "description": "Zero-PII live order synced in real time across QR guests, Chef Display, Waiter, and Admin devices.",
+      "description": "Zero-PII live order synced in real time across QR guests, Chef Display, Waiter, Cashier, and Admin devices with atomic daily sequence numbering.",
       "type": "object",
       "properties": {
         "restaurantId": { "type": "string", "maxLength": 128 },
         "orderNumber": { "type": "string", "maxLength": 40 },
+        "sequenceNumber": { "type": "number" },
+        "businessDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         "tableId": { "type": "string", "maxLength": 128 },
         "tableNumber": { "type": "number" },
         "tableLabel": { "type": "string", "maxLength": 60 },
@@ -148,13 +150,45 @@
         "tax": { "type": "number" },
         "discount": { "type": "number" },
         "total": { "type": "number" },
-        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED", "COMPLETED", "CANCELLED"] },
-        "paymentStatus": { "type": "string", "enum": ["UNPAID", "PAID", "REFUNDED"] },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "PREPARING", "READY", "SERVED", "COMPLETED", "REJECTED", "CANCELLED"] },
+        "paymentStatus": { "type": "string", "enum": ["UNPAID", "PENDING", "PAID", "FAILED", "REFUNDED"] },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "UPI", "ONLINE", "CARD", "RAZORPAY_TEST"] },
+        "paymentReference": { "type": "string", "maxLength": 128 },
         "specialInstructions": { "type": "string", "maxLength": 400 },
+        "rejectedReason": { "type": "string", "maxLength": 300 },
+        "cancelledReason": { "type": "string", "maxLength": 300 },
+        "archived": { "type": "boolean" },
+        "archivedAtMs": { "type": "number" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "statusHistory": { "type": "array" },
         "createdAtMs": { "type": "number" },
         "updatedAtMs": { "type": "number" }
       },
       "required": ["restaurantId", "orderNumber", "tableId", "tableNumber", "tableLabel", "source", "items", "subtotal", "tax", "discount", "total", "status", "paymentStatus", "createdAtMs", "updatedAtMs"]
+    },
+    "DailyOrderSequence": {
+      "title": "DailyOrderSequence",
+      "description": "Per-restaurant atomic daily sequential order counter updated only via Firestore transactions.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "businessDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "lastSeq": { "type": "number" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["restaurantId", "businessDate", "lastSeq", "updatedAtMs"]
+    },
+    "OrderIdempotency": {
+      "title": "OrderIdempotency",
+      "description": "Immutable idempotency lock preventing duplicate order creation on double-click or network retry.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["restaurantId", "orderId", "orderNumber", "createdAtMs"]
     },
     "AuditLog": {
       "title": "AuditLog",
@@ -205,7 +239,15 @@
     },
     "/restaurants/{restaurantId}/liveOrders/{orderId}": {
       "schema": { "$ref": "#/entities/LiveOrder" },
-      "description": "Live zero-PII kitchen queue orders synced across customer phones, chef displays, and waiters."
+      "description": "Live zero-PII kitchen queue orders synced across customer phones, chef displays, waiters, cashiers, and admins."
+    },
+    "/restaurants/{restaurantId}/sequences/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyOrderSequence" },
+      "description": "Atomic per-restaurant daily sequential order counter."
+    },
+    "/restaurants/{restaurantId}/idempotency/{keyHash}": {
+      "schema": { "$ref": "#/entities/OrderIdempotency" },
+      "description": "Immutable idempotency guard records for order creation."
     },
     "/restaurants/{restaurantId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

@@ -6,6 +6,7 @@ import { getSocket } from '../lib/socket.ts';
 import { playKitchenChime } from '../lib/sound.ts';
 import { subscribeDemoEvents } from '../lib/staticDemoApi.ts';
 import {
+  formatCurrency,
   KitchenStation,
   OrderStatus,
   UserRole,
@@ -13,7 +14,7 @@ import {
   type Order,
   type Restaurant,
 } from '../types/restaurant.ts';
-import { formatTimeAgo } from './shared/StatusLabels.tsx';
+import { formatTimeAgo, PaymentStatusText } from './shared/StatusLabels.tsx';
 
 interface KitchenViewProps {
   session: AuthSession;
@@ -194,7 +195,7 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
     };
   }, [session.user.restaurantSlug, session.user.restaurantId, soundEnabled, loadOrders, mergeOrdersList, showBanner]);
 
-  const advanceOrder = async (order: Order, nextStatus: OrderStatus) => {
+  const advanceOrder = async (order: Order, nextStatus: OrderStatus, reason?: string) => {
     const prevStatus = order.status;
     setBusyOrderId(order.id);
     inFlightRef.current.set(order.id, nextStatus);
@@ -207,7 +208,11 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
     let cloudUpdated = false;
     let cloudError: Error | null = null;
     try {
-      const res = await updateLiveOrderStatus(order.restaurantId, order.id, nextStatus);
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, nextStatus, {
+        reason,
+        actorName: session.user.name,
+        existingHistory: order.history,
+      });
       cloudUpdated = res.updated;
     } catch (err) {
       cloudError = err instanceof Error ? err : new Error('Cloud sync update failed.');
@@ -216,10 +221,17 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
     let apiUpdated = false;
     let apiError: Error | null = null;
     try {
-      await apiFetch<{ order: Order }>(`/api/ops/orders/${order.id}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: nextStatus, orderSnapshot: order }),
-      });
+      if (nextStatus === OrderStatus.REJECTED) {
+        await apiFetch<{ order: Order }>(`/api/ops/orders/${order.id}/reject`, {
+          method: 'POST',
+          body: JSON.stringify({ reason, orderSnapshot: order }),
+        });
+      } else {
+        await apiFetch<{ order: Order }>(`/api/ops/orders/${order.id}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: nextStatus, reason, orderSnapshot: order }),
+        });
+      }
       apiUpdated = true;
     } catch (err) {
       apiError = err instanceof Error ? err : new Error('Status update failed.');
@@ -241,6 +253,7 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
 
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
+      if (o.archived) return false;
       if (stationFilter === 'ALL') return true;
       return o.items.some((item) => item.station === stationFilter);
     });
@@ -287,7 +300,8 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
               {soundEnabled ? <Volume2 className="w-4 h-4 text-orange-400" /> : <VolumeX className="w-4 h-4 text-zinc-500" />}
               <span className="hidden sm:inline">{soundEnabled ? 'Sound on' : 'Muted'}</span>
             </button>
-            {(session.user.role === UserRole.RESTAURANT_ADMIN ||
+            {(session.user.role === UserRole.RESTAURANT_OWNER ||
+              session.user.role === UserRole.RESTAURANT_ADMIN ||
               session.user.role === UserRole.SUPER_ADMIN) && (
               <button
                 type="button"
@@ -406,6 +420,15 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
                           ))}
                       </ul>
 
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <PaymentStatusText status={order.paymentStatus} method={order.paymentMethod} />
+                        </div>
+                        <span className="font-mono font-bold text-zinc-200 tabular-nums shrink-0">
+                          {formatCurrency(order.total, restaurant?.currencySymbol || '₹')}
+                        </span>
+                      </div>
+
                       {order.specialInstructions && (
                         <p className="text-xs text-amber-200 bg-amber-950/50 border border-amber-900/60 rounded-lg px-2.5 py-2">
                           Order note: {order.specialInstructions}
@@ -413,14 +436,26 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
                       )}
 
                       {col.nextStatus && col.actionLabel && (
-                        <button
-                          type="button"
-                          disabled={busyOrderId === order.id}
-                          onClick={() => void advanceOrder(order, col.nextStatus!)}
-                          className="w-full h-11 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-bold hover:bg-orange-500 hover:text-white disabled:opacity-50 transition"
-                        >
-                          {busyOrderId === order.id ? 'Updating...' : col.actionLabel}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busyOrderId === order.id}
+                            onClick={() => void advanceOrder(order, col.nextStatus!)}
+                            className="flex-1 h-11 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-bold hover:bg-orange-500 hover:text-white disabled:opacity-50 transition"
+                          >
+                            {busyOrderId === order.id ? 'Updating...' : col.actionLabel}
+                          </button>
+                          {col.status === OrderStatus.PENDING && (
+                            <button
+                              type="button"
+                              disabled={busyOrderId === order.id}
+                              onClick={() => void advanceOrder(order, OrderStatus.REJECTED, 'Rejected by kitchen')}
+                              className="h-11 px-3.5 rounded-lg border border-red-800/80 text-red-400 text-xs font-semibold hover:bg-red-950/60 disabled:opacity-50 transition"
+                            >
+                              Reject
+                            </button>
+                          )}
+                        </div>
                       )}
                     </article>
                   ))

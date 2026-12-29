@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -36,7 +36,9 @@ interface CartLine {
 
 interface CustomerMenuViewProps {
   restaurantSlug: string;
-  tableToken: string;
+  tableToken?: string;
+  tableNumber?: number;
+  tableLocked?: boolean;
   onNavigate: (path: string) => void;
 }
 
@@ -58,9 +60,12 @@ interface PublicTableOption {
 export function CustomerMenuView({
   restaurantSlug,
   tableToken,
+  tableNumber,
+  tableLocked = false,
   onNavigate,
 }: CustomerMenuViewProps) {
   const isOnline = useOnlineStatus();
+  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey('qr'));
   const [data, setData] = useState<PublicMenuPayload | null>(null);
   const [availableTables, setAvailableTables] = useState<PublicTableOption[]>([]);
   const [loading, setLoading] = useState(true);
@@ -108,16 +113,23 @@ export function CustomerMenuView({
 
   const loadMenu = useCallback(async () => {
     try {
+      const menuEndpoint =
+        typeof tableNumber === 'number' && Number.isInteger(tableNumber)
+          ? `/api/public/menu-by-number/${encodeURIComponent(restaurantSlug)}/${tableNumber}`
+          : `/api/public/menu/${encodeURIComponent(restaurantSlug)}/${encodeURIComponent(
+              tableToken || 'sg_t1_9kF2mQ7pX4vR'
+            )}`;
       const [payload, tableRes] = await Promise.all([
-        apiFetch<PublicMenuPayload>(
-          `/api/public/menu/${encodeURIComponent(restaurantSlug)}/${encodeURIComponent(tableToken)}`
-        ),
+        apiFetch<PublicMenuPayload>(menuEndpoint),
         apiFetch<{ tables: PublicTableOption[] }>(
           `/api/public/restaurants/${encodeURIComponent(restaurantSlug)}/tables`
         ),
       ]);
       setData(payload);
       setAvailableTables(tableRes.tables || []);
+      if (tableLocked && payload.table) {
+        setSelectedTableNumber(String(payload.table.number));
+      }
       // Keep only live updates for orders placed in this customer session
       setMyOrders((prev) => {
         if (!prev.length) return prev;
@@ -132,7 +144,7 @@ export function CustomerMenuView({
     } finally {
       setLoading(false);
     }
-  }, [restaurantSlug, tableToken, persistMyOrders]);
+  }, [restaurantSlug, tableToken, tableNumber, tableLocked, persistMyOrders]);
 
   useEffect(() => {
     setLoading(true);
@@ -150,7 +162,9 @@ export function CustomerMenuView({
     const socket = getSocket();
     const join = () => {
       socket.emit('join:restaurant', restaurantSlug);
-      socket.emit('join:table', { restaurantSlug, tableToken });
+      if (data?.table.qrToken || tableToken) {
+        socket.emit('join:table', { restaurantSlug, tableToken: data?.table.qrToken || tableToken });
+      }
     };
     join();
     socket.on('connect', join);
@@ -248,6 +262,7 @@ export function CustomerMenuView({
 
   const updateQty = (item: MenuItem, delta: number) => {
     if (!item.available) return;
+    idempotencyKeyRef.current = makeIdempotencyKey('qr');
     setCart((prev) => {
       const existing = prev[item.id];
       const nextQty = (existing?.quantity ?? 0) + delta;
@@ -275,10 +290,10 @@ export function CustomerMenuView({
   };
 
   const selectedTable = availableTables.find((t) => String(t.number) === selectedTableNumber);
-  const activeTableToken = selectedTable?.qrToken || tableToken;
+  const activeTableToken = selectedTable?.qrToken || data?.table.qrToken || tableToken || '';
 
   const handlePlaceOrder = async () => {
-    if (!data || !cartLines.length) return;
+    if (!data || !cartLines.length || submitting) return;
     if (!selectedTableNumber || !selectedTable) {
       setTableError('Please select your table number to submit your order.');
       setCartOpen(true);
@@ -297,7 +312,7 @@ export function CustomerMenuView({
           restaurantSlug,
           tableToken: selectedTable.qrToken,
           source: OrderSource.QR,
-          idempotencyKey: makeIdempotencyKey('qr'),
+          idempotencyKey: idempotencyKeyRef.current,
           specialInstructions: orderNote.trim() || undefined,
           customerName: customerName.trim() || undefined,
           customerPhone: customerPhone.trim() || undefined,
@@ -308,23 +323,27 @@ export function CustomerMenuView({
           })),
         }),
       });
-      // Sync straight to Firestore so Chef Display & Waiter on separate phones see it instantly
+      // Sync via atomic Firestore transaction so every device gets a unique sequential order number.
+      let finalizedOrder = res.order;
       try {
-        await publishLiveOrder(res.order);
+        finalizedOrder = await publishLiveOrder(res.order, restaurantSlug);
       } catch (fsErr) {
         console.warn('Firestore live order publish warning:', fsErr);
       }
+      idempotencyKeyRef.current = makeIdempotencyKey('qr');
       setCart({});
       setOrderNote('');
       setCartOpen(false);
       setMyOrders((prev) => {
-        if (prev.some((o) => o.id === res.order.id)) return prev;
-        const next = [res.order, ...prev];
+        if (prev.some((o) => o.id === finalizedOrder.id)) return prev;
+        const next = [finalizedOrder, ...prev];
         persistMyOrders(next);
         return next;
       });
       setTab('orders');
-      setToast(`Order ${res.order.orderNumber} sent to the kitchen for Table ${res.order.tableNumber}.`);
+      setToast(
+        `Order ${finalizedOrder.orderNumber} sent to the kitchen for Table ${finalizedOrder.tableNumber}.`
+      );
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Order could not be placed.');
     } finally {
@@ -826,7 +845,7 @@ export function CustomerMenuView({
             </div>
 
             <div className="p-6 overflow-y-auto space-y-4">
-              {/* Compulsory Table Number Selector */}
+              {/* Table Number Selector (Locked when opened via table-specific QR code) */}
               <div
                 className={`rounded-xl border p-4 ${
                   tableError
@@ -834,34 +853,49 @@ export function CustomerMenuView({
                     : 'border-orange-200 dark:border-orange-900/50 bg-orange-50/60 dark:bg-orange-950/20'
                 }`}
               >
-                <label className="block text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  Table number <span className="text-red-600">*</span>
-                </label>
-                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
-                  Required so the waiter &amp; kitchen know where to deliver your order.
-                </p>
-                <div className="mt-3 grid grid-cols-5 gap-2">
-                  {availableTables.map((t) => {
-                    const active = String(t.number) === selectedTableNumber;
-                    return (
-                      <button
-                        key={t.number}
-                        type="button"
-                        onClick={() => {
-                          setSelectedTableNumber(String(t.number));
-                          setTableError('');
-                        }}
-                        className={`h-10 rounded-lg font-mono text-sm font-bold border transition ${
-                          active
-                            ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
-                            : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 hover:border-orange-400'
-                        }`}
-                      >
-                        {t.number}
-                      </button>
-                    );
-                  })}
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-bold text-zinc-900 dark:text-zinc-100">
+                    Table number <span className="text-red-600">*</span>
+                  </label>
+                  {tableLocked && selectedTable && (
+                    <span className="text-[11px] font-semibold text-orange-700 dark:text-orange-300">
+                      Detected from QR
+                    </span>
+                  )}
                 </div>
+                {tableLocked && selectedTable ? (
+                  <p className="mt-2 font-mono text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                    Table {selectedTable.number} · {selectedTable.label}
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+                      Required so the waiter &amp; kitchen know where to deliver your order.
+                    </p>
+                    <div className="mt-3 grid grid-cols-5 gap-2">
+                      {availableTables.map((t) => {
+                        const active = String(t.number) === selectedTableNumber;
+                        return (
+                          <button
+                            key={t.number}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTableNumber(String(t.number));
+                              setTableError('');
+                            }}
+                            className={`h-10 rounded-lg font-mono text-sm font-bold border transition ${
+                              active
+                                ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
+                                : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 hover:border-orange-400'
+                            }`}
+                          >
+                            {t.number}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
                 {tableError && (
                   <p className="mt-2 text-xs font-semibold text-red-600 dark:text-red-400">
                     {tableError}

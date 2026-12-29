@@ -7,6 +7,7 @@ import {
   PaymentMethod,
   PaymentStatus,
   TableStatus,
+  TERMINAL_ORDER_STATUSES,
   UserRole,
   type AnalyticsSummary,
   type AuditLogEntry,
@@ -23,6 +24,7 @@ import {
   type Restaurant,
   type StaffMember,
 } from '../types/restaurant.ts';
+import { calculateOrderTotals, formatOrderNumber, fromMinorUnits, getBusinessDateKey, toMinorUnits } from './money.ts';
 
 const STORAGE_KEY = 'restaurant_os_live_v2';
 const SYNC_CHANNEL = 'restaurant_os_live_sync';
@@ -90,7 +92,7 @@ function randToken(prefix: string): string {
 }
 
 function roundMoney(n: number): number {
-  return Math.round(n * 100) / 100;
+  return fromMinorUnits(toMinorUnits(n));
 }
 
 function createInitialDemoDb(): DemoDb {
@@ -140,7 +142,9 @@ function createInitialDemoDb(): DemoDb {
 
   const staff: StaffMember[] = [
     { id: 'staff_super_admin', restaurantId: spiceGardenId, name: 'Aarav Mehta', email: 'superadmin@demo.com', role: UserRole.SUPER_ADMIN, active: true, assignedTableNumbers: [], createdAt: minutesAgoIso(60 * 24 * 90) },
+    { id: 'staff_owner_sg', restaurantId: spiceGardenId, name: 'Kavita Singh', email: 'owner@demo.com', role: UserRole.RESTAURANT_OWNER, active: true, assignedTableNumbers: [], createdAt: minutesAgoIso(60 * 24 * 85) },
     { id: 'staff_admin_sg', restaurantId: spiceGardenId, name: 'Priya Sharma', email: 'admin@demo.com', role: UserRole.RESTAURANT_ADMIN, active: true, assignedTableNumbers: [], createdAt: minutesAgoIso(60 * 24 * 80) },
+    { id: 'staff_cashier_sg', restaurantId: spiceGardenId, name: 'Neha Kapoor', email: 'cashier@demo.com', role: UserRole.CASHIER, active: true, assignedTableNumbers: [], createdAt: minutesAgoIso(60 * 24 * 70) },
     { id: 'staff_waiter_sg', restaurantId: spiceGardenId, name: 'Rohan Verma', email: 'waiter@demo.com', role: UserRole.WAITER, active: true, assignedTableNumbers: [1, 2, 3, 4, 5, 6], createdAt: minutesAgoIso(60 * 24 * 60) },
     { id: 'staff_chef_sg', restaurantId: spiceGardenId, name: 'Chef Vikram Nair', email: 'chef@demo.com', role: UserRole.CHEF, active: true, assignedTableNumbers: [], createdAt: minutesAgoIso(60 * 24 * 60) },
     { id: 'staff_waiter_sg2', restaurantId: spiceGardenId, name: 'Ananya Rao', email: 'ananya@spicegarden.demo', role: UserRole.WAITER, active: true, assignedTableNumbers: [7, 8, 9, 10], createdAt: minutesAgoIso(60 * 24 * 35) },
@@ -410,6 +414,15 @@ export async function handleStaticDemoRequest<T>(
     return { user: session.user } as T;
   }
 
+  if (pathname === '/api/auth/refresh' && method === 'POST') {
+    if (!session) throw new Error('Authentication required.');
+    return {
+      token: randToken('demo_tok'),
+      expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 12).toISOString(),
+      user: session.user,
+    } as T;
+  }
+
   // --- PUBLIC TABLES & MENU ---
   const tablesMatch = pathname.match(/^\/api\/public\/restaurants\/([^/]+)\/tables$/);
   if (tablesMatch && method === 'GET') {
@@ -444,21 +457,40 @@ export async function handleStaticDemoRequest<T>(
     } as T;
   }
 
+  const menuByNumMatch = pathname.match(/^\/api\/public\/menu-by-number\/([^/]+)\/(\d+)$/);
+  if (menuByNumMatch && method === 'GET') {
+    const rest = db.restaurants.find((r) => r.slug === menuByNumMatch[1]);
+    const num = Number(menuByNumMatch[2]);
+    const table = rest && db.tables.find((t) => t.restaurantId === rest.id && t.number === num);
+    if (!rest || !table) throw new Error(`Table ${num} was not found.`);
+    return {
+      restaurant: rest,
+      table,
+      categories: db.categories.filter((c) => c.restaurantId === rest.id && c.active).sort((a, b) => a.sortOrder - b.sortOrder),
+      items: db.menuItems.filter((i) => i.restaurantId === rest.id),
+      activeOrders: db.orders.filter((o) => o.restaurantId === rest.id && o.tableId === table.id && o.status !== OrderStatus.CANCELLED),
+    } as T;
+  }
+
   // --- CREATE ORDERS (QR OR WAITER) ---
   if ((pathname === '/api/public/orders' || pathname === '/api/ops/orders') && method === 'POST') {
     const isWaiter = pathname === '/api/ops/orders';
+    const idemKey = String(body.idempotencyKey || randToken('idem'));
+    const prior = db.orders.find((o) => o.idempotencyKey === idemKey);
+    if (prior) {
+      return { order: prior, duplicate: true } as T;
+    }
+
     const rest = db.restaurants.find((r) => r.slug === String(body.restaurantSlug));
     const table = rest && db.tables.find((t) => t.restaurantId === rest.id && t.qrToken === String(body.tableToken));
     if (!rest || !table) throw new Error('Invalid restaurant or table QR code.');
 
     const rawItems = Array.isArray(body.items) ? body.items : [];
     const resolved: OrderItem[] = [];
-    let subtotal = 0;
     for (const line of rawItems as Array<{ menuItemId: string; quantity: number; specialInstructions?: string }>) {
       const m = db.menuItems.find((i) => i.id === line.menuItemId && i.restaurantId === rest.id);
       if (!m || !m.available) throw new Error('One or more items are unavailable.');
       const qty = Math.max(1, Math.min(50, Math.floor(Number(line.quantity) || 1)));
-      subtotal += m.price * qty;
       resolved.push({
         menuItemId: m.id,
         name: m.name,
@@ -469,14 +501,16 @@ export async function handleStaticDemoRequest<T>(
         specialInstructions: line.specialInstructions,
       });
     }
-    subtotal = roundMoney(subtotal);
-    const tax = roundMoney((subtotal * rest.taxRate) / 100);
-    const total = roundMoney(subtotal + tax);
+    const { subtotal, tax, discount, total } = calculateOrderTotals(resolved, rest.taxRate, 0);
+    const businessDate = getBusinessDateKey();
+    const seq = db.orderSeq++;
     const nowIso = new Date().toISOString();
     const order: Order = {
       id: randToken('ord'),
       restaurantId: rest.id,
-      orderNumber: `${rest.slug === 'spice-garden' ? 'SG' : 'BB'}-${db.orderSeq++}`,
+      orderNumber: formatOrderNumber(rest.slug, seq),
+      sequenceNumber: seq,
+      businessDate,
       tableId: table.id,
       tableNumber: table.number,
       tableLabel: table.label,
@@ -485,12 +519,13 @@ export async function handleStaticDemoRequest<T>(
       items: resolved,
       subtotal,
       tax,
-      discount: 0,
+      discount,
       total,
       status: OrderStatus.PENDING,
       paymentStatus: PaymentStatus.UNPAID,
+      archived: false,
       specialInstructions: body.specialInstructions ? String(body.specialInstructions) : undefined,
-      idempotencyKey: String(body.idempotencyKey || randToken('idem')),
+      idempotencyKey: idemKey,
       history: [{ status: OrderStatus.PENDING, changedBy: isWaiter ? actorName : 'Guest (QR)', at: nowIso }],
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -545,32 +580,175 @@ export async function handleStaticDemoRequest<T>(
     } as T;
   }
 
-  const ordStatusMatch = pathname.match(/^\/api\/ops\/orders\/([^/]+)\/status$/);
-  if (ordStatusMatch && method === 'PATCH') {
-    const restId = resolveRestId(db, session, url);
-    let order = db.orders.find((o) => o.id === ordStatusMatch[1] && o.restaurantId === restId);
+  const upsertSnapshot = (orderId: string, restId: string): Order | undefined => {
+    let order = db.orders.find((o) => o.id === orderId && o.restaurantId === restId);
     if (!order && body.orderSnapshot && typeof body.orderSnapshot === 'object') {
       const snap = body.orderSnapshot as Order;
-      if (snap.id === ordStatusMatch[1] && snap.restaurantId === restId) {
+      if (snap.id === orderId && snap.restaurantId === restId) {
         order = { ...snap, history: Array.isArray(snap.history) ? [...snap.history] : [] };
         db.orders.unshift(order);
       }
     }
+    return order;
+  };
+
+  if ((pathname === '/api/orders' || pathname === '/api/kitchen/orders') && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    const list = db.orders
+      .filter((o) => o.restaurantId === restId && (pathname.includes('kitchen') ? !o.archived : true))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return pathname.includes('kitchen')
+      ? ({ orders: list } as T)
+      : ({ orders: list, total: list.length, page: 1, pageSize: 200 } as T);
+  }
+
+  const ordStatusMatch = pathname.match(/^\/api\/(?:ops|kitchen)\/orders\/([^/]+)\/status$/);
+  if (ordStatusMatch && method === 'PATCH') {
+    const restId = resolveRestId(db, session, url);
+    const order = upsertSnapshot(ordStatusMatch[1], restId);
     if (!order) throw new Error('Order not found.');
     const next = body.status as OrderStatus;
-    const isAdmin = actorRole === UserRole.RESTAURANT_ADMIN || actorRole === UserRole.SUPER_ADMIN;
-    if (!ALLOWED_ORDER_TRANSITIONS[order.status].includes(next) && !isAdmin) {
-      throw new Error(`Cannot move order from ${order.status} to ${next}.`);
+    const isAdmin =
+      actorRole === UserRole.RESTAURANT_OWNER ||
+      actorRole === UserRole.RESTAURANT_ADMIN ||
+      actorRole === UserRole.SUPER_ADMIN;
+    if (!ALLOWED_ORDER_TRANSITIONS[order.status].includes(next)) {
+      if (!isAdmin || TERMINAL_ORDER_STATUSES.includes(order.status)) {
+        throw new Error(`Cannot move order from ${order.status} to ${next}.`);
+      }
     }
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
     const nowIso = new Date().toISOString();
     order.status = next;
     order.updatedAt = nowIso;
-    order.history.push({ status: next, changedBy: actorName, at: nowIso });
+    if (next === OrderStatus.REJECTED && reason) order.rejectedReason = reason;
+    if (next === OrderStatus.CANCELLED && reason) order.cancelledReason = reason;
+    order.history.push({ status: next, changedBy: reason ? `${actorName} (${reason})` : actorName, at: nowIso });
     const table = db.tables.find((t) => t.id === order.tableId);
     saveDb(db);
     broadcastDemoEvent({ type: 'order:status_changed', payload: order });
     if (table) broadcastDemoEvent({ type: 'table:updated', payload: table });
     return { order, table } as T;
+  }
+
+  const ordRejectCancelMatch = pathname.match(/^\/api\/ops\/orders\/([^/]+)\/(reject|cancel)$/);
+  if (ordRejectCancelMatch && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const order = upsertSnapshot(ordRejectCancelMatch[1], restId);
+    if (!order) throw new Error('Order not found.');
+    const next = ordRejectCancelMatch[2] === 'reject' ? OrderStatus.REJECTED : OrderStatus.CANCELLED;
+    if (TERMINAL_ORDER_STATUSES.includes(order.status)) {
+      throw new Error(`Order is already ${order.status}.`);
+    }
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+    const nowIso = new Date().toISOString();
+    order.status = next;
+    order.updatedAt = nowIso;
+    if (next === OrderStatus.REJECTED && reason) order.rejectedReason = reason;
+    if (next === OrderStatus.CANCELLED && reason) order.cancelledReason = reason;
+    order.history.push({ status: next, changedBy: reason ? `${actorName} (${reason})` : actorName, at: nowIso });
+    const table = db.tables.find((t) => t.id === order.tableId);
+    saveDb(db);
+    broadcastDemoEvent({ type: 'order:status_changed', payload: order });
+    return { order, table } as T;
+  }
+
+  const ordPayMatch = pathname.match(/^\/api\/ops\/orders\/([^/]+)\/payment$/);
+  if (ordPayMatch && method === 'PATCH') {
+    const restId = resolveRestId(db, session, url);
+    const order = upsertSnapshot(ordPayMatch[1], restId);
+    if (!order) throw new Error('Order not found.');
+    const payMethod = body.paymentMethod as PaymentMethod | undefined;
+    let nextPayStatus = body.paymentStatus as PaymentStatus;
+    if (nextPayStatus === PaymentStatus.PAID && payMethod === PaymentMethod.UPI && body.confirmReceived === false) {
+      nextPayStatus = PaymentStatus.PENDING;
+    }
+    const nowIso = new Date().toISOString();
+    if (payMethod) order.paymentMethod = payMethod;
+    order.paymentStatus = nextPayStatus;
+    order.updatedAt = nowIso;
+    let payment: Payment | undefined;
+    if (nextPayStatus === PaymentStatus.PAID && payMethod) {
+      payment = {
+        id: randToken('pay'),
+        restaurantId: restId,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        tableNumber: order.tableNumber,
+        method: payMethod,
+        amount: order.total,
+        status: 'CAPTURED',
+        idempotencyKey: String(body.idempotencyKey || `pay_${order.id}_${payMethod}`),
+        reference: `${payMethod}-${Math.floor(10000 + Math.random() * 89999)}`,
+        createdAt: nowIso,
+      };
+      db.payments.unshift(payment);
+      order.paymentReference = payment.reference;
+    }
+    order.history.push({
+      status: order.status,
+      changedBy: `${actorName} (Payment: ${nextPayStatus}${payMethod ? ` via ${payMethod}` : ''})`,
+      at: nowIso,
+    });
+    saveDb(db);
+    broadcastDemoEvent({ type: 'order:status_changed', payload: order });
+    return { order, payment } as T;
+  }
+
+  const ordArchiveMatch = pathname.match(/^\/api\/ops\/orders\/([^/]+)\/archive$/);
+  if (ordArchiveMatch && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const order = upsertSnapshot(ordArchiveMatch[1], restId);
+    if (!order) throw new Error('Order not found.');
+    const archived = body.archived !== false;
+    const nowIso = new Date().toISOString();
+    order.archived = archived;
+    order.archivedAt = archived ? nowIso : undefined;
+    order.archivedBy = archived ? actorName : undefined;
+    order.updatedAt = nowIso;
+    order.history.push({ status: order.status, changedBy: `${actorName} (${archived ? 'Archived' : 'Restored'})`, at: nowIso });
+    saveDb(db);
+    broadcastDemoEvent({ type: 'order:status_changed', payload: order });
+    return { order } as T;
+  }
+
+  if (pathname === '/api/admin/orders/bulk-archive' && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const ids = Array.isArray(body.orderIds) ? (body.orderIds as string[]) : [];
+    const archivedIds: string[] = [];
+    const nowIso = new Date().toISOString();
+    for (const id of ids) {
+      const order = db.orders.find((o) => o.id === id && o.restaurantId === restId);
+      if (order && !order.archived) {
+        order.archived = true;
+        order.archivedAt = nowIso;
+        order.archivedBy = actorName;
+        order.updatedAt = nowIso;
+        archivedIds.push(id);
+      }
+    }
+    saveDb(db);
+    return { archivedIds } as T;
+  }
+
+  const ordDeleteMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)$/);
+  if (ordDeleteMatch && method === 'DELETE') {
+    const restId = resolveRestId(db, session, url);
+    const order = db.orders.find((o) => o.id === ordDeleteMatch[1] && o.restaurantId === restId);
+    if (!order) throw new Error('Order not found.');
+    const nowIso = new Date().toISOString();
+    order.archived = true;
+    order.archivedAt = nowIso;
+    order.archivedBy = actorName;
+    order.updatedAt = nowIso;
+    saveDb(db);
+    return {
+      action:
+        order.status === OrderStatus.COMPLETED || order.paymentStatus === PaymentStatus.PAID
+          ? 'archived'
+          : 'soft_deleted',
+      order,
+    } as T;
   }
 
   const opsBillMatch = pathname.match(/^\/api\/ops\/tables\/([^/]+)\/request-bill$/);
@@ -705,6 +883,24 @@ export async function handleStaticDemoRequest<T>(
     db.tables.push(table);
     saveDb(db);
     return { table } as T;
+  }
+
+  const tblEditMatch = pathname.match(/^\/api\/admin\/tables\/([^/]+)$/);
+  if (tblEditMatch && method === 'PATCH') {
+    const restId = resolveRestId(db, session, url);
+    const table = db.tables.find((t) => t.id === tblEditMatch[1] && t.restaurantId === restId);
+    if (!table) throw new Error('Table not found.');
+    if (body.number !== undefined) table.number = Number(body.number);
+    if (body.label !== undefined) table.label = String(body.label);
+    if (body.capacity !== undefined) table.capacity = Number(body.capacity);
+    saveDb(db);
+    return { table } as T;
+  }
+  if (tblEditMatch && method === 'DELETE') {
+    const restId = resolveRestId(db, session, url);
+    db.tables = db.tables.filter((t) => !(t.id === tblEditMatch[1] && t.restaurantId === restId));
+    saveDb(db);
+    return { ok: true } as T;
   }
 
   const rotateMatch = pathname.match(/^\/api\/admin\/tables\/([^/]+)\/rotate-qr$/);

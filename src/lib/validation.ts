@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { KitchenStation, OrderSource, OrderStatus, PaymentMethod, UserRole } from '../types/restaurant.ts';
+import {
+  KitchenStation,
+  OrderSource,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  UserRole,
+} from '../types/restaurant.ts';
 
 export const loginSchema = z.object({
   email: z.string().trim().email().max(180),
@@ -25,6 +32,23 @@ export const createOrderSchema = z.object({
 
 export const updateOrderStatusSchema = z.object({
   status: z.nativeEnum(OrderStatus),
+  reason: z.string().trim().max(300).optional(),
+});
+
+export const updateOrderPaymentSchema = z.object({
+  paymentStatus: z.nativeEnum(PaymentStatus),
+  paymentMethod: z.nativeEnum(PaymentMethod).optional(),
+  reference: z.string().trim().max(128).optional(),
+  confirmReceived: z.boolean().optional(),
+  idempotencyKey: z.string().trim().min(6).max(128).optional(),
+});
+
+export const orderReasonSchema = z.object({
+  reason: z.string().trim().max(300).optional(),
+});
+
+export const bulkArchiveSchema = z.object({
+  orderIds: z.array(z.string().min(1).max(120)).min(1).max(100),
 });
 
 export const demoPaymentSchema = z.object({
@@ -62,10 +86,23 @@ export const tableSchema = z.object({
   assignedWaiterId: z.string().max(120).optional(),
 });
 
+export const tablePatchSchema = z.object({
+  number: z.number().int().min(1).max(500).optional(),
+  label: z.string().trim().min(1).max(40).optional(),
+  capacity: z.number().int().min(1).max(40).optional(),
+  assignedWaiterId: z.string().max(120).optional(),
+});
+
 export const staffSchema = z.object({
   name: z.string().trim().min(2).max(100),
   email: z.string().trim().email().max(180),
-  role: z.enum([UserRole.RESTAURANT_ADMIN, UserRole.WAITER, UserRole.CHEF]),
+  role: z.enum([
+    UserRole.RESTAURANT_OWNER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.CASHIER,
+    UserRole.WAITER,
+    UserRole.CHEF,
+  ]),
   password: z.string().min(8).max(128).optional(),
   assignedTableNumbers: z.array(z.number().int().min(1).max(500)).max(100).default([]),
   active: z.boolean().default(true),

@@ -18,23 +18,34 @@ import {
   type Restaurant,
   type StaffMember,
   TableStatus,
+  TERMINAL_ORDER_STATUSES,
   UserRole,
 } from '../src/types/restaurant.ts';
+import { calculateOrderTotals, formatOrderNumber, fromMinorUnits, getBusinessDateKey, toMinorUnits } from '../src/lib/money.ts';
 import { buildSeedDatabase, type SeedDatabase, type StaffAccount } from './seedData.ts';
 import { generateId, generateQrToken, hashPassword } from './security.ts';
 
 let db: SeedDatabase = buildSeedDatabase();
-let orderSeq = 1042;
+// Per-restaurant daily sequence counters: `${restaurantId}:${YYYY-MM-DD}` -> last assigned integer
+const dailySequences = new Map<string, number>();
 const idempotentOrders = new Map<string, Order>();
 const idempotentPayments = new Map<string, Payment>();
 
+function nextDailyOrderSequence(restaurantId: string, businessDate: string): number {
+  const key = `${restaurantId}:${businessDate}`;
+  const current = dailySequences.get(key) ?? 1000;
+  const next = current + 1;
+  dailySequences.set(key, next);
+  return next;
+}
+
 function roundMoney(n: number): number {
-  return Math.round(n * 100) / 100;
+  return fromMinorUnits(toMinorUnits(n));
 }
 
 export function resetDemoDatabase(): void {
   db = buildSeedDatabase();
-  orderSeq = 1042;
+  dailySequences.clear();
   idempotentOrders.clear();
   idempotentPayments.clear();
 }
@@ -207,6 +218,15 @@ export function getPublicMenuByToken(
   return { restaurant, table, categories, items, activeOrders };
 }
 
+export function getPublicTableByNumber(
+  restaurantSlug: string,
+  tableNumber: number
+): DiningTable | undefined {
+  const restaurant = getRestaurantBySlug(restaurantSlug);
+  if (!restaurant || restaurant.status !== 'ACTIVE') return undefined;
+  return db.tables.find((t) => t.restaurantId === restaurant.id && t.number === tableNumber);
+}
+
 export function getTablePublicDemoList(restaurantSlug: string): Array<{
   number: number;
   label: string;
@@ -363,6 +383,52 @@ export function createTable(
   return table;
 }
 
+export function updateTable(
+  restaurantId: string,
+  tableId: string,
+  input: { number?: number; label?: string; capacity?: number; assignedWaiterId?: string },
+  actorName: string,
+  actorRole: string
+): DiningTable {
+  const table = db.tables.find((t) => t.id === tableId && t.restaurantId === restaurantId);
+  if (!table) throw new Error('Table not found.');
+  if (
+    input.number !== undefined &&
+    input.number !== table.number &&
+    db.tables.some((t) => t.restaurantId === restaurantId && t.number === input.number)
+  ) {
+    throw new Error(`Table ${input.number} already exists.`);
+  }
+  if (input.number !== undefined) table.number = input.number;
+  if (input.label !== undefined) table.label = input.label;
+  if (input.capacity !== undefined) table.capacity = input.capacity;
+  if (input.assignedWaiterId !== undefined) table.assignedWaiterId = input.assignedWaiterId;
+  addAuditLog(restaurantId, actorName, actorRole, 'Table Updated', `${table.label} (#${table.number})`);
+  return table;
+}
+
+export function deleteTable(
+  restaurantId: string,
+  tableId: string,
+  actorName: string,
+  actorRole: string
+): void {
+  const idx = db.tables.findIndex((t) => t.id === tableId && t.restaurantId === restaurantId);
+  if (idx === -1) throw new Error('Table not found.');
+  const hasActiveOrder = db.orders.some(
+    (o) =>
+      o.restaurantId === restaurantId &&
+      o.tableId === tableId &&
+      !o.archived &&
+      !TERMINAL_ORDER_STATUSES.includes(o.status)
+  );
+  if (hasActiveOrder) {
+    throw new Error('Cannot delete a table with active orders.');
+  }
+  const [removed] = db.tables.splice(idx, 1);
+  addAuditLog(restaurantId, actorName, actorRole, 'Table Deleted', `${removed.label} (#${removed.number})`);
+}
+
 export function regenerateTableQrToken(
   restaurantId: string,
   tableId: string,
@@ -458,9 +524,8 @@ export function createOrderAuthoritative(input: {
     throw new Error('Invalid or revoked table QR code.');
   }
 
-  // Server-authoritative price calculation — NEVER trust frontend prices or totals
+  // Server-authoritative integer minor-unit price calculation — NEVER trust frontend prices or totals
   const resolvedItems: OrderItem[] = [];
-  let subtotal = 0;
 
   for (const line of input.items) {
     const menuItem = db.menuItems.find(
@@ -475,7 +540,6 @@ export function createOrderAuthoritative(input: {
     if (!Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 50) {
       throw new Error(`Invalid quantity for ${menuItem.name}.`);
     }
-    subtotal += menuItem.price * line.quantity;
     resolvedItems.push({
       menuItemId: menuItem.id,
       name: menuItem.name,
@@ -487,16 +551,18 @@ export function createOrderAuthoritative(input: {
     });
   }
 
-  subtotal = roundMoney(subtotal);
-  const tax = roundMoney((subtotal * restaurant.taxRate) / 100);
-  const discount = 0;
-  const total = roundMoney(subtotal + tax - discount);
+  // Only allocate sequence number AFTER all validation succeeds
+  const { subtotal, tax, discount, total } = calculateOrderTotals(resolvedItems, restaurant.taxRate, 0);
+  const businessDate = getBusinessDateKey();
+  const sequenceNumber = nextDailyOrderSequence(restaurant.id, businessDate);
   const nowIso = new Date().toISOString();
 
   const order: Order = {
     id: generateId('ord'),
     restaurantId: restaurant.id,
-    orderNumber: `${restaurant.slug === 'spice-garden' ? 'SG' : 'BB'}-${orderSeq++}`,
+    orderNumber: formatOrderNumber(restaurant.slug, sequenceNumber),
+    sequenceNumber,
+    businessDate,
     tableId: table.id,
     tableNumber: table.number,
     tableLabel: table.label,
@@ -509,6 +575,7 @@ export function createOrderAuthoritative(input: {
     total,
     status: OrderStatus.PENDING,
     paymentStatus: PaymentStatus.UNPAID,
+    archived: false,
     specialInstructions: input.specialInstructions,
     idempotencyKey: input.idempotencyKey,
     history: [{ status: OrderStatus.PENDING, changedBy: input.createdBy, at: nowIso }],
@@ -568,12 +635,78 @@ export function getOrders(restaurantId: string): Order[] {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+export function getOrderById(restaurantId: string, orderId: string): Order | undefined {
+  return db.orders.find((o) => o.restaurantId === restaurantId && o.id === orderId);
+}
+
+export function queryOrders(
+  restaurantId: string,
+  filters: {
+    status?: string;
+    tableNumber?: number;
+    paymentMethod?: string;
+    date?: string;
+    search?: string;
+    archived?: 'only' | 'include' | 'exclude';
+    page?: number;
+    pageSize?: number;
+  }
+): { orders: Order[]; total: number; page: number; pageSize: number } {
+  let list = db.orders.filter((o) => o.restaurantId === restaurantId);
+
+  if (filters.archived === 'only') {
+    list = list.filter((o) => Boolean(o.archived));
+  } else if (filters.archived !== 'include') {
+    list = list.filter((o) => !o.archived);
+  }
+
+  if (filters.status && filters.status !== 'ALL') {
+    if (filters.status === 'ACTIVE') {
+      list = list.filter((o) => !TERMINAL_ORDER_STATUSES.includes(o.status));
+    } else if (filters.status === 'CANCELLED_OR_REJECTED') {
+      list = list.filter(
+        (o) => o.status === OrderStatus.CANCELLED || o.status === OrderStatus.REJECTED
+      );
+    } else {
+      list = list.filter((o) => o.status === filters.status);
+    }
+  }
+  if (filters.tableNumber) {
+    list = list.filter((o) => o.tableNumber === filters.tableNumber);
+  }
+  if (filters.paymentMethod && filters.paymentMethod !== 'ALL') {
+    list = list.filter((o) => o.paymentMethod === filters.paymentMethod);
+  }
+  if (filters.date) {
+    list = list.filter(
+      (o) => (o.businessDate || o.createdAt.slice(0, 10)) === filters.date
+    );
+  }
+  if (filters.search) {
+    const q = filters.search.trim().toLowerCase();
+    list = list.filter(
+      (o) =>
+        o.orderNumber.toLowerCase().includes(q) ||
+        o.tableLabel.toLowerCase().includes(q) ||
+        String(o.tableNumber).includes(q)
+    );
+  }
+
+  list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const total = list.length;
+  const pageSize = Math.max(1, Math.min(200, filters.pageSize || 50));
+  const page = Math.max(1, filters.page || 1);
+  const start = (page - 1) * pageSize;
+  return { orders: list.slice(start, start + pageSize), total, page, pageSize };
+}
+
 export function updateOrderStatus(
   restaurantId: string,
   orderId: string,
   nextStatus: OrderStatus,
   actorName: string,
-  actorRole: UserRole
+  actorRole: UserRole,
+  reason?: string
 ): { order: Order; table: DiningTable | undefined } {
   const order = db.orders.find(
     (o) => o.id === orderId && o.restaurantId === restaurantId
@@ -581,11 +714,15 @@ export function updateOrderStatus(
   if (!order) throw new Error('Order not found.');
 
   const allowed = ALLOWED_ORDER_TRANSITIONS[order.status];
-  const isAdminOverride =
-    actorRole === UserRole.RESTAURANT_ADMIN || actorRole === UserRole.SUPER_ADMIN;
+  const isPrivileged =
+    actorRole === UserRole.RESTAURANT_OWNER ||
+    actorRole === UserRole.RESTAURANT_ADMIN ||
+    actorRole === UserRole.SUPER_ADMIN;
 
-  if (!allowed.includes(nextStatus) && !isAdminOverride) {
-    throw new Error(`Invalid status transition from ${order.status} to ${nextStatus}.`);
+  if (!allowed.includes(nextStatus)) {
+    if (!isPrivileged || TERMINAL_ORDER_STATUSES.includes(order.status)) {
+      throw new Error(`Invalid status transition from ${order.status} to ${nextStatus}.`);
+    }
   }
   if (
     nextStatus === OrderStatus.CANCELLED &&
@@ -598,7 +735,13 @@ export function updateOrderStatus(
   const nowIso = new Date().toISOString();
   order.status = nextStatus;
   order.updatedAt = nowIso;
-  order.history.push({ status: nextStatus, changedBy: actorName, at: nowIso });
+  if (nextStatus === OrderStatus.REJECTED && reason) order.rejectedReason = reason;
+  if (nextStatus === OrderStatus.CANCELLED && reason) order.cancelledReason = reason;
+  order.history.push({
+    status: nextStatus,
+    changedBy: reason ? `${actorName} (${reason})` : actorName,
+    at: nowIso,
+  });
 
   const table = db.tables.find((t) => t.id === order.tableId);
   if (nextStatus === OrderStatus.COMPLETED && table) {
@@ -606,8 +749,8 @@ export function updateOrderStatus(
       (o) =>
         o.tableId === table.id &&
         o.id !== order.id &&
-        o.status !== OrderStatus.COMPLETED &&
-        o.status !== OrderStatus.CANCELLED
+        !o.archived &&
+        !TERMINAL_ORDER_STATUSES.includes(o.status)
     );
     if (!remainingOpen && order.paymentStatus === PaymentStatus.PAID) {
       table.status = TableStatus.AVAILABLE;
@@ -621,9 +764,158 @@ export function updateOrderStatus(
     actorName,
     actorRole,
     'Order Status Changed',
-    `${order.orderNumber} moved to ${nextStatus}.`
+    `${order.orderNumber} moved to ${nextStatus}${reason ? ` — ${reason}` : ''}.`
   );
   return { order, table };
+}
+
+export function updateOrderPayment(
+  restaurantId: string,
+  orderId: string,
+  input: {
+    paymentStatus: PaymentStatus;
+    paymentMethod?: PaymentMethod;
+    reference?: string;
+    confirmReceived?: boolean;
+    idempotencyKey?: string;
+  },
+  actorName: string,
+  actorRole: UserRole
+): { order: Order; payment?: Payment } {
+  const order = db.orders.find(
+    (o) => o.id === orderId && o.restaurantId === restaurantId
+  );
+  if (!order) throw new Error('Order not found.');
+
+  // Selecting UPI without explicit confirmation must leave payment PENDING, never auto-PAID.
+  let nextStatus = input.paymentStatus;
+  if (
+    nextStatus === PaymentStatus.PAID &&
+    input.paymentMethod === PaymentMethod.UPI &&
+    input.confirmReceived === false
+  ) {
+    nextStatus = PaymentStatus.PENDING;
+  }
+
+  const nowIso = new Date().toISOString();
+  if (input.paymentMethod) order.paymentMethod = input.paymentMethod;
+  order.paymentStatus = nextStatus;
+  if (input.reference) order.paymentReference = input.reference;
+  order.updatedAt = nowIso;
+
+  let payment: Payment | undefined;
+  if (nextStatus === PaymentStatus.PAID && input.paymentMethod) {
+    const key = input.idempotencyKey || `pay_${order.id}_${input.paymentMethod}`;
+    const prior = idempotentPayments.get(key);
+    if (prior) {
+      payment = prior;
+    } else {
+      payment = {
+        id: generateId('pay'),
+        restaurantId,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        tableNumber: order.tableNumber,
+        method: input.paymentMethod,
+        amount: order.total,
+        status: 'CAPTURED',
+        idempotencyKey: key,
+        reference:
+          input.reference ||
+          `${input.paymentMethod}-${Math.floor(10000 + Math.random() * 89999)}`,
+        createdAt: nowIso,
+      };
+      db.payments.unshift(payment);
+      idempotentPayments.set(key, payment);
+      order.paymentReference = payment.reference;
+    }
+  }
+
+  order.history.push({
+    status: order.status,
+    changedBy: `${actorName} (Payment: ${nextStatus}${input.paymentMethod ? ` via ${input.paymentMethod}` : ''})`,
+    at: nowIso,
+  });
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    'Payment Updated',
+    `${order.orderNumber} payment set to ${nextStatus}${input.paymentMethod ? ` (${input.paymentMethod})` : ''}.`
+  );
+
+  return { order, payment };
+}
+
+export function archiveOrder(
+  restaurantId: string,
+  orderId: string,
+  archived: boolean,
+  actorName: string,
+  actorRole: UserRole
+): Order {
+  const order = db.orders.find((o) => o.id === orderId && o.restaurantId === restaurantId);
+  if (!order) throw new Error('Order not found.');
+  const nowIso = new Date().toISOString();
+  order.archived = archived;
+  order.archivedAt = archived ? nowIso : undefined;
+  order.archivedBy = archived ? actorName : undefined;
+  order.updatedAt = nowIso;
+  order.history.push({
+    status: order.status,
+    changedBy: `${actorName} (${archived ? 'Archived' : 'Restored'})`,
+    at: nowIso,
+  });
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    archived ? 'Order Archived' : 'Order Restored',
+    `${order.orderNumber} ${archived ? 'archived' : 'restored'}.`
+  );
+  return order;
+}
+
+export function bulkArchiveOrders(
+  restaurantId: string,
+  orderIds: string[],
+  actorName: string,
+  actorRole: UserRole
+): { archivedIds: string[] } {
+  const archivedIds: string[] = [];
+  for (const id of orderIds) {
+    const order = db.orders.find((o) => o.id === id && o.restaurantId === restaurantId);
+    if (order && !order.archived) {
+      archiveOrder(restaurantId, id, true, actorName, actorRole);
+      archivedIds.push(id);
+    }
+  }
+  return { archivedIds };
+}
+
+export function deleteOrderSafe(
+  restaurantId: string,
+  orderId: string,
+  actorName: string,
+  actorRole: UserRole
+): { action: 'archived' | 'soft_deleted'; order: Order } {
+  const order = db.orders.find((o) => o.id === orderId && o.restaurantId === restaurantId);
+  if (!order) throw new Error('Order not found.');
+  // Completed or paid orders are preserved via archiving for financial auditability.
+  const archived = archiveOrder(restaurantId, orderId, true, actorName, actorRole);
+  const action =
+    order.status === OrderStatus.COMPLETED || order.paymentStatus === PaymentStatus.PAID
+      ? 'archived'
+      : 'soft_deleted';
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    action === 'archived' ? 'Order Preserved (Archived)' : 'Order Soft-Deleted',
+    `${order.orderNumber} moved to archive by ${actorName}.`
+  );
+  return { action, order: archived };
 }
 
 export function processDemoPayment(

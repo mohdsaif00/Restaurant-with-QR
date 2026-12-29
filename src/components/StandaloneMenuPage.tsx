@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Minus, Plus, Search, ShoppingBag, X } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey } from '../lib/api.ts';
 import { publishLiveOrder, subscribeLiveOrders } from '../lib/firestoreLive.ts';
@@ -49,9 +49,16 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
   const [searchInput, setSearchInput] = useState('');
   const [vegOnly, setVegOnly] = useState(false);
 
+  const initialTableParam = useMemo(() => {
+    const raw = new URLSearchParams(window.location.search).get('table');
+    return raw && /^\d{1,3}$/.test(raw) ? raw : '';
+  }, []);
+  const tableLocked = Boolean(initialTableParam);
+  const idempotencyKeyRef = useRef<string>(makeIdempotencyKey('qr'));
+
   const [cart, setCart] = useState<Record<string, { item: MenuItem; qty: number }>>({});
   const [checkoutOpen, setCheckoutOpen] = useState(false);
-  const [selectedTableNumber, setSelectedTableNumber] = useState('');
+  const [selectedTableNumber, setSelectedTableNumber] = useState(initialTableParam);
   const [tableError, setTableError] = useState('');
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -122,6 +129,7 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
 
   const updateQty = (item: MenuItem, delta: number) => {
     if (!item.available) return;
+    idempotencyKeyRef.current = makeIdempotencyKey('qr');
     setCart((prev) => {
       const nextQty = (prev[item.id]?.qty ?? 0) + delta;
       if (nextQty <= 0) {
@@ -134,7 +142,7 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
   };
 
   const handleOrder = async () => {
-    if (!data || !cartLines.length) return;
+    if (!data || !cartLines.length || submitting) return;
     if (!chosenTable) {
       setTableError('Please select your table number.');
       setCheckoutOpen(true);
@@ -151,7 +159,7 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
           restaurantSlug,
           tableToken: chosenTable.qrToken,
           source: OrderSource.QR,
-          idempotencyKey: makeIdempotencyKey('qr'),
+          idempotencyKey: idempotencyKeyRef.current,
           specialInstructions: note.trim() || undefined,
           items: cartLines.map((l) => ({
             menuItemId: l.item.id,
@@ -159,10 +167,11 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
           })),
         }),
       });
-      // Publish straight to Firestore so the Kitchen Display receives it instantly across devices
-      await publishLiveOrder(res.order);
+      // Publish via atomic Firestore transaction so every device gets a unique sequential order number.
+      const finalizedOrder = await publishLiveOrder(res.order, restaurantSlug);
+      idempotencyKeyRef.current = makeIdempotencyKey('qr');
 
-      setPlacedOrder(res.order);
+      setPlacedOrder(finalizedOrder);
       setCart({});
       setNote('');
       setCheckoutOpen(false);
@@ -471,37 +480,49 @@ export function StandaloneMenuPage({ restaurantSlug = 'spice-garden' }: Standalo
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4">
-              {/* Compulsory Table Number Picker */}
+              {/* Table Number Picker (locked when opened via table-specific QR URL) */}
               <div
                 className={`rounded-xl border p-4 ${
                   tableError ? 'border-red-500 bg-red-50' : 'border-orange-200 bg-orange-50/70'
                 }`}
               >
-                <label className="block text-xs font-bold text-zinc-900">
-                  Select table number <span className="text-red-600">*</span>
-                </label>
-                <div className="mt-3 grid grid-cols-5 gap-2">
-                  {tables.map((t) => {
-                    const active = String(t.number) === selectedTableNumber;
-                    return (
-                      <button
-                        key={t.number}
-                        type="button"
-                        onClick={() => {
-                          setSelectedTableNumber(String(t.number));
-                          setTableError('');
-                        }}
-                        className={`h-11 rounded-lg font-mono text-sm font-bold border transition ${
-                          active
-                            ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
-                            : 'bg-white border-zinc-200 text-zinc-900 hover:border-orange-400'
-                        }`}
-                      >
-                        {t.number}
-                      </button>
-                    );
-                  })}
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-zinc-900">
+                    {tableLocked ? 'Table number' : 'Select table number'}{' '}
+                    <span className="text-red-600">*</span>
+                  </label>
+                  {tableLocked && chosenTable && (
+                    <span className="text-[11px] font-semibold text-orange-700">Detected from QR</span>
+                  )}
                 </div>
+                {tableLocked && chosenTable ? (
+                  <p className="mt-2 font-mono text-sm font-bold text-zinc-900">
+                    Table {chosenTable.number} · {chosenTable.label}
+                  </p>
+                ) : (
+                  <div className="mt-3 grid grid-cols-5 gap-2">
+                    {tables.map((t) => {
+                      const active = String(t.number) === selectedTableNumber;
+                      return (
+                        <button
+                          key={t.number}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTableNumber(String(t.number));
+                            setTableError('');
+                          }}
+                          className={`h-11 rounded-lg font-mono text-sm font-bold border transition ${
+                            active
+                              ? 'bg-orange-600 border-orange-600 text-white shadow-sm'
+                              : 'bg-white border-zinc-200 text-zinc-900 hover:border-orange-400'
+                          }`}
+                        >
+                          {t.number}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {tableError && (
                   <p className="mt-2 text-xs font-semibold text-red-600">{tableError}</p>
                 )}

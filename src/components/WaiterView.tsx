@@ -201,20 +201,21 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
           })),
         }),
       });
+      let finalizedOrder = res.order;
       try {
-        await publishLiveOrder(res.order);
+        finalizedOrder = await publishLiveOrder(res.order, data.restaurant.slug);
       } catch {
         // fallback already saved locally/server
       }
       setCart({});
       setNote('');
       setData((prev) =>
-        prev && !prev.orders.some((o) => o.id === res.order.id)
-          ? { ...prev, orders: [res.order, ...prev.orders] }
+        prev && !prev.orders.some((o) => o.id === finalizedOrder.id)
+          ? { ...prev, orders: [finalizedOrder, ...prev.orders] }
           : prev
       );
       setTab('orders');
-      setToast(`Order ${res.order.orderNumber} sent to kitchen for ${selectedTable.label}.`);
+      setToast(`Order ${finalizedOrder.orderNumber} sent to kitchen for ${selectedTable.label}.`);
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Unable to submit order.');
     } finally {
@@ -235,7 +236,10 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
     let cloudUpdated = false;
     let cloudErr: Error | null = null;
     try {
-      const res = await updateLiveOrderStatus(order.restaurantId, order.id, OrderStatus.SERVED);
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, OrderStatus.SERVED, {
+        actorName: session.user.name,
+        existingHistory: order.history,
+      });
       cloudUpdated = res.updated;
     } catch (err) {
       cloudErr = err instanceof Error ? err : new Error('Cloud sync update failed.');
@@ -556,7 +560,12 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {data.orders
-                .filter((o) => o.status !== OrderStatus.CANCELLED)
+                .filter(
+                  (o) =>
+                    !o.archived &&
+                    o.status !== OrderStatus.CANCELLED &&
+                    o.status !== OrderStatus.REJECTED
+                )
                 .slice(0, 20)
                 .map((order) => (
                   <article
