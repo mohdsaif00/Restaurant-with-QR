@@ -808,6 +808,13 @@ async function startServer(): Promise<void> {
         safeError(res, 404, 'API endpoint not found.');
         return;
       }
+      if (req.path === '/order' || req.path === '/order/' || req.path === '/menu.html') {
+        const menuFile = path.join(distPath, 'menu.html');
+        if (fs.existsSync(menuFile)) {
+          res.sendFile(menuFile);
+          return;
+        }
+      }
       const indexFile = path.join(distPath, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);

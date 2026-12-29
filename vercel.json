@@ -1,5 +1,6 @@
 {
   "rewrites": [
+    { "source": "/order(.*)", "destination": "/menu.html" },
     { "source": "/menu/(.*)", "destination": "/index.html" },
     { "source": "/admin(.*)", "destination": "/index.html" },
     { "source": "/waiter(.*)", "destination": "/index.html" },

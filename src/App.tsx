@@ -12,6 +12,7 @@ import { CustomerMenuView } from './components/CustomerMenuView.tsx';
 import { KitchenView } from './components/KitchenView.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { LoginView } from './components/LoginView.tsx';
+import { StandaloneMenuPage } from './components/StandaloneMenuPage.tsx';
 import { WaiterView } from './components/WaiterView.tsx';
 import { ErrorBoundary } from './components/shared/ErrorBoundary.tsx';
 
@@ -95,6 +96,15 @@ export default function App() {
   const toggleTheme = useCallback(() => setIsDark((v) => !v), []);
 
   const renderRoute = () => {
+    const params = new URLSearchParams(window.location.search);
+
+    // Dedicated external menu-only ordering page: /order or /?page=order
+    if (pathname.startsWith('/order') || params.get('page') === 'order') {
+      const slug = params.get('menu');
+      const safeSlug = slug && /^[a-z0-9-]+$/.test(slug) ? slug : 'spice-garden';
+      return <StandaloneMenuPage restaurantSlug={safeSlug} />;
+    }
+
     // Public QR Menu route: /menu/:slug/:tableToken or /?menu=:slug&table=:tableToken
     const menuMatch = pathname.match(/^\/menu\/([a-z0-9-]+)\/([a-zA-Z0-9_-]+)\/?$/);
     if (menuMatch) {
@@ -107,7 +117,6 @@ export default function App() {
       );
     }
 
-    const params = new URLSearchParams(window.location.search);
     const qMenu = params.get('menu');
     const qTable = params.get('table');
     if (qMenu && /^[a-z0-9-]+$/.test(qMenu)) {
