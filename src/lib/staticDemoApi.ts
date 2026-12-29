@@ -405,6 +405,11 @@ export async function handleStaticDemoRequest<T>(
     return { ok: true } as T;
   }
 
+  if (pathname === '/api/auth/me' && method === 'GET') {
+    if (!session) throw new Error('Authentication required.');
+    return { user: session.user } as T;
+  }
+
   // --- PUBLIC TABLES & MENU ---
   const tablesMatch = pathname.match(/^\/api\/public\/restaurants\/([^/]+)\/tables$/);
   if (tablesMatch && method === 'GET') {
@@ -543,7 +548,14 @@ export async function handleStaticDemoRequest<T>(
   const ordStatusMatch = pathname.match(/^\/api\/ops\/orders\/([^/]+)\/status$/);
   if (ordStatusMatch && method === 'PATCH') {
     const restId = resolveRestId(db, session, url);
-    const order = db.orders.find((o) => o.id === ordStatusMatch[1] && o.restaurantId === restId);
+    let order = db.orders.find((o) => o.id === ordStatusMatch[1] && o.restaurantId === restId);
+    if (!order && body.orderSnapshot && typeof body.orderSnapshot === 'object') {
+      const snap = body.orderSnapshot as Order;
+      if (snap.id === ordStatusMatch[1] && snap.restaurantId === restId) {
+        order = { ...snap, history: Array.isArray(snap.history) ? [...snap.history] : [] };
+        db.orders.unshift(order);
+      }
+    }
     if (!order) throw new Error('Order not found.');
     const next = body.status as OrderStatus;
     const isAdmin = actorRole === UserRole.RESTAURANT_ADMIN || actorRole === UserRole.SUPER_ADMIN;
@@ -716,7 +728,14 @@ export async function handleStaticDemoRequest<T>(
 
   if (pathname === '/api/admin/payments/demo' && method === 'POST') {
     const restId = resolveRestId(db, session, url);
-    const order = db.orders.find((o) => o.id === String(body.orderId) && o.restaurantId === restId);
+    let order = db.orders.find((o) => o.id === String(body.orderId) && o.restaurantId === restId);
+    if (!order && body.orderSnapshot && typeof body.orderSnapshot === 'object') {
+      const snap = body.orderSnapshot as Order;
+      if (snap.id === String(body.orderId) && snap.restaurantId === restId) {
+        order = { ...snap, history: Array.isArray(snap.history) ? [...snap.history] : [] };
+        db.orders.unshift(order);
+      }
+    }
     if (!order) throw new Error('Order not found.');
     const methodName = (body.method as PaymentMethod) || PaymentMethod.UPI;
     const payment: Payment = {
@@ -734,6 +753,7 @@ export async function handleStaticDemoRequest<T>(
     };
     db.payments.unshift(payment);
     order.paymentStatus = PaymentStatus.PAID;
+    order.updatedAt = new Date().toISOString();
     saveDb(db);
     return { payment, order, duplicate: false } as T;
   }

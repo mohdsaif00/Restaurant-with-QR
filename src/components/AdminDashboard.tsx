@@ -19,13 +19,14 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey, setSession } from '../lib/api.ts';
-import { fetchLiveOrders, subscribeLiveOrders } from '../lib/firestoreLive.ts';
+import { fetchLiveOrders, subscribeLiveOrders, updateLiveOrderStatus } from '../lib/firestoreLive.ts';
 import { getSocket } from '../lib/socket.ts';
 import {
   formatCurrency,
   KitchenStation,
   OrderStatus,
   PaymentMethod,
+  PaymentStatus,
   UserRole,
   type AnalyticsSummary,
   type AuditLogEntry,
@@ -131,12 +132,31 @@ export function AdminDashboard({
       const qs = isSuperAdmin ? `?restaurantId=${encodeURIComponent(activeRestaurantId)}` : '';
       const [res, liveOrders] = await Promise.all([
         apiFetch<AdminOverviewPayload>(`/api/admin/overview${qs}`),
-        fetchLiveOrders(activeRestaurantId),
+        fetchLiveOrders(activeRestaurantId).catch(() => [] as Order[]),
       ]);
       const merged = new Map<string, Order>();
       for (const o of res.orders) merged.set(o.id, o);
       for (const o of liveOrders) merged.set(o.id, o);
-      res.orders = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const mergedOrders = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      res.orders = mergedOrders;
+
+      // Recompute headline KPIs so orders placed from other phones are reflected on Dashboard & Analytics.
+      const validOrders = mergedOrders.filter((o) => o.status !== OrderStatus.CANCELLED);
+      const liveRevenue = Math.round(validOrders.reduce((s, o) => s + o.total, 0) * 100) / 100;
+      res.analytics = {
+        ...res.analytics,
+        todaysOrders: validOrders.length,
+        pendingOrders: validOrders.filter((o) =>
+          [OrderStatus.PENDING, OrderStatus.ACCEPTED, OrderStatus.PREPARING, OrderStatus.READY].includes(
+            o.status
+          )
+        ).length,
+        completedOrders: validOrders.filter((o) => o.status === OrderStatus.COMPLETED).length,
+        totalRevenue: Math.max(res.analytics.totalRevenue, liveRevenue),
+        averageOrderValue:
+          validOrders.length > 0 ? Math.round((liveRevenue / validOrders.length) * 100) / 100 : 0,
+      };
+
       setData(res);
       setSettingsDraft(res.restaurant);
       if (!itemCatId && res.categories[0]) setItemCatId(res.categories[0].id);
@@ -320,34 +340,98 @@ export function AdminDashboard({
     }
   };
 
-  const updateOrder = async (orderId: string, status: OrderStatus) => {
+  const updateOrder = async (order: Order, status: OrderStatus) => {
+    let cloudUpdated = false;
+    let cloudErr: Error | null = null;
     try {
-      await apiFetch(`/api/ops/orders/${orderId}/status${qs}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      });
-      await loadOverview();
-      setToast(`Order moved to ${status}.`);
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, status);
+      cloudUpdated = res.updated;
     } catch (err) {
-      setToast(err instanceof Error ? err.message : 'Status update failed.');
+      cloudErr = err instanceof Error ? err : new Error('Cloud sync update failed.');
     }
+
+    let apiUpdated = false;
+    let apiErr: Error | null = null;
+    try {
+      await apiFetch(`/api/ops/orders/${order.id}/status${qs}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, orderSnapshot: order }),
+      });
+      apiUpdated = true;
+    } catch (err) {
+      apiErr = err instanceof Error ? err : new Error('Status update failed.');
+    }
+
+    if (!cloudUpdated && !apiUpdated) {
+      setToast(cloudErr?.message || apiErr?.message || 'Status update failed.');
+      return;
+    }
+
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            orders: prev.orders.map((o) =>
+              o.id === order.id ? { ...o, status, updatedAt: new Date().toISOString() } : o
+            ),
+          }
+        : prev
+    );
+    await loadOverview();
+    setToast(`Order ${order.orderNumber} moved to ${status}.`);
   };
 
-  const captureDemoPayment = async (orderId: string, method: PaymentMethod) => {
+  const captureDemoPayment = async (order: Order, method: PaymentMethod) => {
+    let cloudUpdated = false;
+    let cloudErr: Error | null = null;
+    try {
+      const res = await updateLiveOrderStatus(
+        order.restaurantId,
+        order.id,
+        order.status,
+        PaymentStatus.PAID
+      );
+      cloudUpdated = res.updated;
+    } catch (err) {
+      cloudErr = err instanceof Error ? err : new Error('Cloud payment sync failed.');
+    }
+
+    let apiUpdated = false;
+    let apiErr: Error | null = null;
     try {
       await apiFetch(`/api/admin/payments/demo${qs}`, {
         method: 'POST',
         body: JSON.stringify({
-          orderId,
+          orderId: order.id,
           method,
           idempotencyKey: makeIdempotencyKey('pay'),
+          orderSnapshot: order,
         }),
       });
-      await loadOverview();
-      setToast(`Payment recorded via ${method} (demo mode).`);
+      apiUpdated = true;
     } catch (err) {
-      setToast(err instanceof Error ? err.message : 'Payment failed.');
+      apiErr = err instanceof Error ? err : new Error('Payment failed.');
     }
+
+    if (!cloudUpdated && !apiUpdated) {
+      setToast(cloudErr?.message || apiErr?.message || 'Payment failed.');
+      return;
+    }
+
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            orders: prev.orders.map((o) =>
+              o.id === order.id
+                ? { ...o, paymentStatus: PaymentStatus.PAID, updatedAt: new Date().toISOString() }
+                : o
+            ),
+          }
+        : prev
+    );
+    await loadOverview();
+    setToast(`Payment recorded for ${order.orderNumber} via ${method}.`);
   };
 
   const addStaff = async (e: FormEvent) => {
@@ -670,7 +754,7 @@ export function AdminDashboard({
                           {ord.status === OrderStatus.PENDING && (
                             <button
                               type="button"
-                              onClick={() => void updateOrder(ord.id, OrderStatus.ACCEPTED)}
+                              onClick={() => void updateOrder(ord, OrderStatus.ACCEPTED)}
                               className="h-7 px-2.5 rounded bg-blue-600 text-white text-xs font-medium"
                             >
                               Accept
@@ -679,7 +763,7 @@ export function AdminDashboard({
                           {ord.paymentStatus !== 'PAID' && ord.status !== OrderStatus.CANCELLED && (
                             <button
                               type="button"
-                              onClick={() => void captureDemoPayment(ord.id, PaymentMethod.UPI)}
+                              onClick={() => void captureDemoPayment(ord, PaymentMethod.UPI)}
                               className="h-7 px-2.5 rounded bg-emerald-600 text-white text-xs font-medium"
                             >
                               Mark paid (UPI)
@@ -688,7 +772,7 @@ export function AdminDashboard({
                           {ord.status !== OrderStatus.COMPLETED && ord.status !== OrderStatus.CANCELLED && (
                             <button
                               type="button"
-                              onClick={() => void updateOrder(ord.id, OrderStatus.COMPLETED)}
+                              onClick={() => void updateOrder(ord, OrderStatus.COMPLETED)}
                               className="h-7 px-2.5 rounded border border-zinc-300 dark:border-zinc-700 text-xs font-medium"
                             >
                               Complete

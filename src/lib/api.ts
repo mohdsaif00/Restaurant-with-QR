@@ -97,6 +97,9 @@ export async function apiFetch<T>(
   const data = contentType.includes('application/json') ? await res.json() : null;
 
   if (!res.ok) {
+    if (res.status === 401 && path.startsWith('/api/') && path !== '/api/auth/login') {
+      setSession(null);
+    }
     const message =
       (data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
         ? data.error
@@ -104,6 +107,20 @@ export async function apiFetch<T>(
     throw new Error(message);
   }
   return data as T;
+}
+
+/**
+ * Checks whether a stored staff session is still valid on the backend.
+ * On static deployments (where /api/* returns non-JSON 404), apiFetch
+ * switches to static demo mode and leaves the local session intact.
+ */
+export async function validateSession(): Promise<void> {
+  if (!activeSession || staticDemoMode) return;
+  try {
+    await apiFetch<{ user: AuthSession['user'] }>('/api/auth/me');
+  } catch {
+    // 401 already clears activeSession inside apiFetch; ignore transient network errors.
+  }
 }
 
 export function makeIdempotencyKey(prefix: string): string {

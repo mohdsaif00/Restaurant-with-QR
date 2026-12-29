@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { getSession, subscribeSession } from './lib/api.ts';
+import { getSession, subscribeSession, validateSession } from './lib/api.ts';
 import { testConnection } from './lib/firebase.ts';
 import { UserRole, type AuthSession } from './types/restaurant.ts';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
@@ -64,6 +64,7 @@ export default function App() {
 
   useEffect(() => {
     void testConnection();
+    void validateSession();
   }, []);
 
   useEffect(() => {

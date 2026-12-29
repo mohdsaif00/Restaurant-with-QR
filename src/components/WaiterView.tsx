@@ -66,7 +66,7 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
     try {
       const [res, liveOrders] = await Promise.all([
         apiFetch<OpsBootstrap>('/api/ops/bootstrap'),
-        fetchLiveOrders(session.user.restaurantId),
+        fetchLiveOrders(session.user.restaurantId).catch(() => [] as Order[]),
       ]);
       const merged = new Map<string, Order>();
       for (const o of res.orders) merged.set(o.id, o);
@@ -231,31 +231,44 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
     }
   };
 
-  const handleMarkServed = async (orderId: string) => {
+  const handleMarkServed = async (order: Order) => {
+    let cloudUpdated = false;
+    let cloudErr: Error | null = null;
     try {
-      await updateLiveOrderStatus(session.user.restaurantId, orderId, OrderStatus.SERVED);
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              orders: prev.orders.map((o) =>
-                o.id === orderId ? { ...o, status: OrderStatus.SERVED } : o
-              ),
-            }
-          : prev
-      );
-      try {
-        await apiFetch(`/api/ops/orders/${orderId}/status`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: OrderStatus.SERVED }),
-        });
-      } catch {
-        // ignore if order lives only in Firestore
-      }
-      setToast('Order marked as served.');
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, OrderStatus.SERVED);
+      cloudUpdated = res.updated;
     } catch (err) {
-      setToast(err instanceof Error ? err.message : 'Status update failed.');
+      cloudErr = err instanceof Error ? err : new Error('Cloud sync update failed.');
     }
+
+    let apiUpdated = false;
+    let apiErr: Error | null = null;
+    try {
+      await apiFetch(`/api/ops/orders/${order.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: OrderStatus.SERVED, orderSnapshot: order }),
+      });
+      apiUpdated = true;
+    } catch (err) {
+      apiErr = err instanceof Error ? err : new Error('Status update failed.');
+    }
+
+    if (!cloudUpdated && !apiUpdated) {
+      setToast(cloudErr?.message || apiErr?.message || 'Status update failed.');
+      return;
+    }
+
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            orders: prev.orders.map((o) =>
+              o.id === order.id ? { ...o, status: OrderStatus.SERVED, updatedAt: new Date().toISOString() } : o
+            ),
+          }
+        : prev
+    );
+    setToast(`Order ${order.orderNumber} marked as served.`);
   };
 
   const handleLogout = async () => {
@@ -581,7 +594,7 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
                       {order.status === OrderStatus.READY && (
                         <button
                           type="button"
-                          onClick={() => void handleMarkServed(order.id)}
+                          onClick={() => void handleMarkServed(order)}
                           className="h-9 px-4 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
                         >
                           Mark served

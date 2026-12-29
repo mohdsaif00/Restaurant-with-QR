@@ -117,17 +117,27 @@ export async function updateLiveOrderStatus(
   orderId: string,
   status: OrderStatus,
   paymentStatus?: PaymentStatus
-): Promise<void> {
+): Promise<{ updated: boolean }> {
   const path = `restaurants/${restaurantId}/liveOrders/${orderId}`;
   const ref = doc(db, 'restaurants', restaurantId, 'liveOrders', orderId);
+  const payload: { status: OrderStatus; paymentStatus?: PaymentStatus; updatedAtMs: number } = {
+    status,
+    ...(paymentStatus ? { paymentStatus } : {}),
+    updatedAtMs: Date.now(),
+  };
   try {
-    await updateDoc(ref, {
-      status,
-      ...(paymentStatus ? { paymentStatus } : {}),
-      updatedAtMs: Date.now(),
-    });
+    await updateDoc(ref, payload);
+    return { updated: true };
   } catch (error) {
-    console.warn('Firestore status update skipped:', path, error);
+    const code =
+      error && typeof error === 'object' && 'code' in error ? String((error as { code: unknown }).code) : '';
+    if (code === 'not-found') {
+      console.warn('Firestore order doc not found (local-only order):', path);
+      return { updated: false };
+    }
+    console.error('Firestore status update failed:', path, error);
+    const message = error instanceof Error ? error.message : 'Unable to sync order status.';
+    throw new Error(message);
   }
 }
 

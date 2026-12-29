@@ -74,27 +74,44 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [connected, setConnected] = useState(false);
   const [alertBanner, setAlertBanner] = useState('');
+  const [alertTone, setAlertTone] = useState<'info' | 'error'>('info');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [cloudSynced, setCloudSynced] = useState(false);
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef<Map<string, OrderStatus>>(new Map());
+
+  const showBanner = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
+    setAlertTone(tone);
+    setAlertBanner(message);
+    window.setTimeout(() => {
+      setAlertBanner((curr) => (curr === message ? '' : curr));
+    }, 4500);
+  }, []);
+
+  const mergeOrdersList = useCallback((base: Order[], incoming: Order[]): Order[] => {
+    const merged = new Map<string, Order>();
+    for (const o of base) merged.set(o.id, o);
+    for (const o of incoming) {
+      const pendingStatus = inFlightRef.current.get(o.id);
+      merged.set(o.id, pendingStatus ? { ...o, status: pendingStatus } : o);
+    }
+    return [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, []);
 
   const loadOrders = useCallback(async () => {
-    try {
-      const [res, liveOrders] = await Promise.all([
-        apiFetch<{ restaurant: Restaurant; orders: Order[] }>('/api/ops/bootstrap'),
-        fetchLiveOrders(session.user.restaurantId),
-      ]);
-      setRestaurant(res.restaurant);
-      const merged = new Map<string, Order>();
-      for (const o of res.orders) merged.set(o.id, o);
-      for (const o of liveOrders) merged.set(o.id, o);
-      const list = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      for (const o of list) seenIdsRef.current.add(o.id);
-      setOrders(list);
-    } catch {
-      // handled gracefully on next snapshot
+    const [bootRes, liveRes] = await Promise.allSettled([
+      apiFetch<{ restaurant: Restaurant; orders: Order[] }>('/api/ops/bootstrap'),
+      fetchLiveOrders(session.user.restaurantId),
+    ]);
+    const apiOrders = bootRes.status === 'fulfilled' ? bootRes.value.orders : [];
+    if (bootRes.status === 'fulfilled') setRestaurant(bootRes.value.restaurant);
+    const liveOrders = liveRes.status === 'fulfilled' ? liveRes.value : [];
+    const list = mergeOrdersList(apiOrders, liveOrders);
+    for (const o of list) seenIdsRef.current.add(o.id);
+    if (bootRes.status === 'fulfilled' || liveRes.status === 'fulfilled') {
+      setOrders((prev) => mergeOrdersList(prev, list));
     }
-  }, [session.user.restaurantId]);
+  }, [session.user.restaurantId, mergeOrdersList]);
 
   useEffect(() => {
     void loadOrders();
@@ -151,19 +168,14 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
         );
         if (brandNew) {
           if (soundEnabled) playKitchenChime();
-          setAlertBanner(
-            `New ${brandNew.source} order ${brandNew.orderNumber} — Table ${brandNew.tableNumber}`
+          showBanner(
+            `New ${brandNew.source} order ${brandNew.orderNumber} — Table ${brandNew.tableNumber}`,
+            'info'
           );
-          window.setTimeout(() => setAlertBanner(''), 5000);
         }
       }
       for (const o of liveOrders) seenIdsRef.current.add(o.id);
-      setOrders((prev) => {
-        const merged = new Map<string, Order>();
-        for (const o of prev) merged.set(o.id, o);
-        for (const o of liveOrders) merged.set(o.id, o);
-        return [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      });
+      setOrders((prev) => mergeOrdersList(prev, liveOrders));
     });
 
     const poll = window.setInterval(() => {
@@ -180,30 +192,50 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
       window.removeEventListener('storage', onStorage);
       window.clearInterval(poll);
     };
-  }, [session.user.restaurantSlug, session.user.restaurantId, soundEnabled, loadOrders]);
+  }, [session.user.restaurantSlug, session.user.restaurantId, soundEnabled, loadOrders, mergeOrdersList, showBanner]);
 
-  const advanceOrder = async (orderId: string, nextStatus: OrderStatus) => {
-    setBusyOrderId(orderId);
+  const advanceOrder = async (order: Order, nextStatus: OrderStatus) => {
+    const prevStatus = order.status;
+    setBusyOrderId(order.id);
+    inFlightRef.current.set(order.id, nextStatus);
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === order.id ? { ...o, status: nextStatus, updatedAt: new Date().toISOString() } : o
+      )
+    );
+
+    let cloudUpdated = false;
+    let cloudError: Error | null = null;
     try {
-      await updateLiveOrderStatus(session.user.restaurantId, orderId, nextStatus);
-      setOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderId ? { ...o, status: nextStatus, updatedAt: new Date().toISOString() } : o
-        )
-      );
-      try {
-        await apiFetch<{ order: Order }>(`/api/ops/orders/${orderId}/status`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus }),
-        });
-      } catch {
-        // Order may live in Firestore across devices in static mode
-      }
+      const res = await updateLiveOrderStatus(order.restaurantId, order.id, nextStatus);
+      cloudUpdated = res.updated;
     } catch (err) {
-      setAlertBanner(err instanceof Error ? err.message : 'Status update failed.');
-      window.setTimeout(() => setAlertBanner(''), 4000);
-    } finally {
-      setBusyOrderId(null);
+      cloudError = err instanceof Error ? err : new Error('Cloud sync update failed.');
+    }
+
+    let apiUpdated = false;
+    let apiError: Error | null = null;
+    try {
+      await apiFetch<{ order: Order }>(`/api/ops/orders/${order.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus, orderSnapshot: order }),
+      });
+      apiUpdated = true;
+    } catch (err) {
+      apiError = err instanceof Error ? err : new Error('Status update failed.');
+    }
+
+    inFlightRef.current.delete(order.id);
+    setBusyOrderId(null);
+
+    if (!cloudUpdated && !apiUpdated) {
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? { ...o, status: prevStatus } : o))
+      );
+      showBanner(
+        cloudError?.message || apiError?.message || 'Unable to update order status. Please retry.',
+        'error'
+      );
     }
   };
 
@@ -296,8 +328,13 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
       </header>
 
       {alertBanner && (
-        <div className="bg-orange-600 text-white px-6 py-2.5 text-sm font-semibold flex items-center gap-2">
-          <Bell className="w-4 h-4" />
+        <div
+          role={alertTone === 'error' ? 'alert' : 'status'}
+          className={`px-6 py-2.5 text-sm font-semibold flex items-center gap-2 text-white ${
+            alertTone === 'error' ? 'bg-red-600' : 'bg-orange-600'
+          }`}
+        >
+          <Bell className="w-4 h-4 shrink-0" />
           <span>{alertBanner}</span>
         </div>
       )}
@@ -379,7 +416,7 @@ export function KitchenView({ session, onNavigate }: KitchenViewProps) {
                         <button
                           type="button"
                           disabled={busyOrderId === order.id}
-                          onClick={() => void advanceOrder(order.id, col.nextStatus!)}
+                          onClick={() => void advanceOrder(order, col.nextStatus!)}
                           className="w-full h-11 rounded-lg bg-zinc-100 text-zinc-950 text-xs font-bold hover:bg-orange-500 hover:text-white disabled:opacity-50 transition"
                         >
                           {busyOrderId === order.id ? 'Updating...' : col.actionLabel}
