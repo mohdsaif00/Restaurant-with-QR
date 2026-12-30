@@ -870,6 +870,17 @@ export function AdminDashboard({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {section !== 'billing' && (
+              <button
+                type="button"
+                onClick={() => selectSection('billing')}
+                className="h-9 px-3 rounded-lg bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-orange-700"
+              >
+                <Receipt className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Billing &amp; Print</span>
+                <span className="sm:hidden">Print</span>
+              </button>
+            )}
             <PWAInstallButton compact />
             <button
               type="button"
@@ -914,6 +925,7 @@ export function AdminDashboard({
               onArchiveToggle={toggleArchiveOrder}
               onDeleteOrder={handleDeleteOrder}
               onBulkArchive={handleBulkArchive}
+              onOpenBilling={() => selectSection('billing')}
               onOpenBill={(ord) => {
                 const matched = data.tables.find((t) => t.id === ord.tableId) || {
                   id: ord.tableId,

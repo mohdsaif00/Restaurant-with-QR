@@ -31,6 +31,7 @@ interface AdminOrdersSectionProps {
   onDeleteOrder: (order: Order) => Promise<void>;
   onBulkArchive: (orderIds: string[]) => Promise<void>;
   onOpenBill?: (order: Order) => void;
+  onOpenBilling?: () => void;
 }
 
 const STATUS_TABS: Array<{ key: StatusTab; label: string }> = [
@@ -53,6 +54,7 @@ export function AdminOrdersSection({
   onDeleteOrder,
   onBulkArchive,
   onOpenBill,
+  onOpenBilling,
 }: AdminOrdersSectionProps) {
   const [statusTab, setStatusTab] = useState<StatusTab>('ACTIVE');
   const [tableFilter, setTableFilter] = useState<string>('ALL');
@@ -173,17 +175,29 @@ export function AdminOrdersSection({
           ))}
         </div>
 
-        {canArchiveOrDelete && selectedIds.size > 0 && (
-          <button
-            type="button"
-            disabled={bulkBusy}
-            onClick={() => void handleBulkArchive()}
-            className="h-9 px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-          >
-            <Archive className="w-3.5 h-3.5" />
-            <span>{bulkBusy ? 'Archiving...' : `Archive selected (${selectedIds.size})`}</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenBilling && (
+            <button
+              type="button"
+              onClick={onOpenBilling}
+              className="h-9 px-3.5 rounded-lg border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/30 text-orange-700 dark:text-orange-300 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-orange-100 dark:hover:bg-orange-950/60"
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              <span>Invoices &amp; Print</span>
+            </button>
+          )}
+          {canArchiveOrDelete && selectedIds.size > 0 && (
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkArchive()}
+              className="h-9 px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>{bulkBusy ? 'Archiving...' : `Archive selected (${selectedIds.size})`}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Filter Bar */}
@@ -376,10 +390,10 @@ export function AdminOrdersSection({
                               type="button"
                               onClick={() => onOpenBill(ord)}
                               title="Open table bill / thermal receipt"
-                              className="h-7 px-2 rounded border border-orange-300 dark:border-orange-800 text-orange-700 dark:text-orange-300 text-xs font-medium inline-flex items-center gap-1 hover:bg-orange-50 dark:hover:bg-orange-950/30"
+                              className="h-7 px-2 rounded bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1 hover:bg-orange-700"
                             >
                               <Receipt className="w-3 h-3" />
-                              <span>Bill</span>
+                              <span>Bill / Print</span>
                             </button>
                           )}
 
@@ -600,6 +614,25 @@ export function AdminOrdersSection({
                 </ol>
               </div>
             </div>
+            {onOpenBill &&
+              !activeDetail.archived &&
+              activeDetail.status !== OrderStatus.CANCELLED &&
+              activeDetail.status !== OrderStatus.REJECTED && (
+                <div className="px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = activeDetail;
+                      setDetailOrder(null);
+                      onOpenBill(target);
+                    }}
+                    className="h-9 px-4 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    <span>Print Bill / Download PDF</span>
+                  </button>
+                </div>
+              )}
           </div>
         </div>
       )}

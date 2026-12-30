@@ -610,19 +610,41 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
                         </li>
                       ))}
                     </ul>
-                    <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between">
+                    <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800 flex items-center justify-between gap-2">
                       <span className="font-mono text-sm font-semibold tabular-nums">
                         {formatCurrency(order.total, symbol)}
                       </span>
-                      {order.status === OrderStatus.READY && (
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void handleMarkServed(order)}
-                          className="h-9 px-4 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+                          onClick={() => {
+                            const matched = data.tables.find((t) => t.id === order.tableId) || {
+                              id: order.tableId,
+                              restaurantId: order.restaurantId,
+                              number: order.tableNumber,
+                              label: order.tableLabel,
+                              capacity: 4,
+                              status: 'OCCUPIED',
+                              qrToken: '',
+                              activeOrderCount: 1,
+                            };
+                            setBillingTable(matched as DiningTable);
+                          }}
+                          className="h-9 px-3 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5"
                         >
-                          Mark served
+                          <Receipt className="w-3.5 h-3.5" />
+                          Bill / Print
                         </button>
-                      )}
+                        {order.status === OrderStatus.READY && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkServed(order)}
+                            className="h-9 px-4 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+                          >
+                            Mark served
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </article>
                 ))}

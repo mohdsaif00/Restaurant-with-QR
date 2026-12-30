@@ -56,10 +56,11 @@
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
-  body.thermal-printing > #root > *:not(#thermal-print-portal) {
+  body.thermal-printing > #root,
+  body.thermal-printing > *:not(#thermal-print-portal) {
     display: none !important;
   }
-  body.thermal-printing #thermal-print-portal,
+  body.thermal-printing > #thermal-print-portal,
   #thermal-print-root {
     display: block !important;
     position: static !important;

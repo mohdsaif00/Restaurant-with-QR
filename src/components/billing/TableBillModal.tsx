@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckCircle2, Download, Printer, Receipt, X } from 'lucide-react';
 import { apiFetch, makeIdempotencyKey } from '../../lib/api.ts';
@@ -6,6 +6,7 @@ import { downloadThermalReceiptPdf } from '../../lib/receiptPdf.ts';
 import { dispatchThermalPrint } from '../../lib/thermalPrinter.ts';
 import {
   formatCurrency,
+  InvoiceStatus,
   PaymentMethod,
   PaymentStatus,
   type BillingSettings,
@@ -46,6 +47,7 @@ export function TableBillModal({
   const [busy, setBusy] = useState(false);
   const [issuedInvoice, setIssuedInvoice] = useState<Invoice | null>(null);
   const [paperWidth, setPaperWidth] = useState<ThermalPaperWidth>('80mm');
+  const [printTarget, setPrintTarget] = useState<{ invoice: Invoice; width: ThermalPaperWidth; isReprint: boolean } | null>(null);
   const [error, setError] = useState('');
 
   const loadPreview = useCallback(async () => {
@@ -142,7 +144,76 @@ export function TableBillModal({
     }
   };
 
+  const draftPreviewInvoice = useMemo<Invoice | null>(() => {
+    if (!preview || preview.orders.length === 0) return null;
+    const nowIso = new Date().toISOString();
+    const halfTax = Math.round((preview.taxTotal / 2) * 100) / 100;
+    return {
+      id: 'inv_draft_preview',
+      restaurantId: table.restaurantId,
+      invoiceNumber: `BILL-T${table.number}`,
+      sequenceNumber: 0,
+      fiscalYear: String(new Date().getFullYear()),
+      status: InvoiceStatus.FINALIZED,
+      isProforma: !preview.allPaid,
+      isTableSessionBill: preview.orders.length > 1,
+      tableId: table.id,
+      tableNumber: table.number,
+      tableLabel: table.label,
+      orderIds: preview.orders.map((o) => o.id),
+      orderNumbers: preview.orders.map((o) => o.orderNumber),
+      items: preview.items,
+      subtotal: preview.subtotal,
+      discountAmount: preview.discountAmount,
+      discountLabel: discountLabel.trim() || undefined,
+      taxableAmount: preview.taxableAmount,
+      serviceCharge: preview.serviceCharge,
+      cgst: settings?.splitGst ?? true ? halfTax : 0,
+      sgst: settings?.splitGst ?? true ? Math.round((preview.taxTotal - halfTax) * 100) / 100 : 0,
+      taxTotal: preview.taxTotal,
+      taxRate: preview.taxRate,
+      taxInclusive: preview.taxInclusive,
+      roundingAdjustment: preview.roundingAdjustment,
+      grandTotal: preview.grandTotal,
+      paymentMethod: preview.orders[0]?.paymentMethod,
+      paymentStatus: preview.allPaid ? PaymentStatus.PAID : PaymentStatus.UNPAID,
+      snapshot: {
+        legalName: settings?.legalName || table.label,
+        displayName: settings?.legalName || table.label,
+        address: settings?.address || '',
+        phone: settings?.phone || '',
+        email: settings?.email,
+        gstin: settings?.gstin,
+        logoDataUrl: settings?.logoDataUrl,
+        footerMessage: preview.allPaid
+          ? settings?.footerMessage || 'Thank you for dining with us!'
+          : 'Estimate / Unpaid check — NOT a tax invoice.',
+        paperWidth,
+        taxLabel: settings?.taxLabel || 'GST',
+        splitGst: settings?.splitGst ?? true,
+        showLogo: settings?.showLogo ?? true,
+        showGstin: settings?.showGstin ?? true,
+        showOrderRefs: settings?.showOrderRefs ?? true,
+        showTaxBreakdown: settings?.showTaxBreakdown ?? true,
+        showPaymentDetails: settings?.showPaymentDetails ?? true,
+        compactMode: settings?.compactMode ?? false,
+        currencySymbol: symbol,
+      },
+      printCount: 0,
+      issuedBy: 'Preview',
+      issuedAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }, [preview, settings, table, discountLabel, paperWidth, symbol]);
+
   const handlePrint = async (inv: Invoice, width: ThermalPaperWidth) => {
+    const isDraft = inv.id === 'inv_draft_preview';
+    const isReprint = !isDraft && inv.printCount > 0;
+    setPrintTarget({ invoice: inv, width, isReprint });
+
+    // Wait for portal DOM to mount before triggering window.print()
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+
     try {
       const cfg: PrinterConfig = printer || {
         restaurantId: inv.restaurantId,
@@ -158,14 +229,16 @@ export function TableBillModal({
         updatedAt: new Date().toISOString(),
       };
       const printRes = await dispatchThermalPrint(inv, { ...cfg, paperWidth: width }, {
-        isReprint: inv.printCount > 0,
+        isReprint,
         widthOverride: width,
       });
-      const updated = await apiFetch<{ invoice: Invoice }>(
-        `/api/billing/invoices/${inv.id}/print${restaurantQs}`,
-        { method: 'POST', body: JSON.stringify({ method: printRes.method }) }
-      );
-      setIssuedInvoice(updated.invoice);
+      if (!isDraft) {
+        const updated = await apiFetch<{ invoice: Invoice }>(
+          `/api/billing/invoices/${inv.id}/print${restaurantQs}`,
+          { method: 'POST', body: JSON.stringify({ method: printRes.method }) }
+        );
+        setIssuedInvoice(updated.invoice);
+      }
       onToast(printRes.message);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Print failed.');
@@ -246,20 +319,6 @@ export function TableBillModal({
               <div className="bg-zinc-100 dark:bg-zinc-950 rounded-xl p-4 overflow-x-auto">
                 <ThermalReceipt invoice={issuedInvoice} paperWidthOverride={paperWidth} />
               </div>
-              {typeof document !== 'undefined' &&
-                createPortal(
-                  <div id="thermal-print-portal" className="hidden print-only">
-                    <div id="thermal-print-root">
-                      <ThermalReceipt
-                        invoice={issuedInvoice}
-                        paperWidthOverride={paperWidth}
-                        isReprint={issuedInvoice.printCount > 0}
-                        forPrint
-                      />
-                    </div>
-                  </div>,
-                  document.body
-                )}
             </div>
           ) : loading ? (
             <p className="py-10 text-center text-sm text-zinc-500">Calculating table bill...</p>
@@ -276,14 +335,45 @@ export function TableBillModal({
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
-                <span>
-                  Combining <strong className="text-zinc-900 dark:text-zinc-100">{preview.orders.length}</strong>{' '}
-                  order(s): <span className="font-mono">{preview.orders.map((o) => o.orderNumber).join(', ')}</span>
-                </span>
-                <span className={preview.allPaid ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-amber-600 font-semibold'}>
-                  {preview.allPaid ? 'All orders PAID' : 'Payment pending'}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2.5 bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-xl p-3">
+                <div className="text-xs text-zinc-600 dark:text-zinc-400">
+                  <span>
+                    Combining <strong className="text-zinc-900 dark:text-zinc-100">{preview.orders.length}</strong>{' '}
+                    order(s): <span className="font-mono">{preview.orders.map((o) => o.orderNumber).join(', ')}</span>
+                  </span>
+                  <span className={`ml-2 font-semibold ${preview.allPaid ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-600'}`}>
+                    {preview.allPaid ? '· PAID' : '· Unpaid check'}
+                  </span>
+                </div>
+                {draftPreviewInvoice && (
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={paperWidth}
+                      onChange={(e) => setPaperWidth(e.target.value as ThermalPaperWidth)}
+                      aria-label="Receipt paper width"
+                      className="h-8 px-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono"
+                    >
+                      <option value="58mm">58mm</option>
+                      <option value="80mm">80mm</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void handlePrint(draftPreviewInvoice, paperWidth)}
+                      className="h-8 px-3 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Print Bill
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadThermalReceiptPdf(draftPreviewInvoice, paperWidth)}
+                      className="h-8 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download PDF
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-x-auto">
@@ -447,6 +537,22 @@ export function TableBillModal({
           )}
         </div>
       </div>
+
+      {printTarget &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div id="thermal-print-portal" className="hidden print-only">
+            <div id="thermal-print-root">
+              <ThermalReceipt
+                invoice={printTarget.invoice}
+                paperWidthOverride={printTarget.width}
+                isReprint={printTarget.isReprint}
+                forPrint
+              />
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
