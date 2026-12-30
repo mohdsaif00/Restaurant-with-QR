@@ -12,19 +12,35 @@ import {
   type AnalyticsSummary,
   type AuditLogEntry,
   type AuthSession,
+  type BillingSettings,
+  type BillingSummary,
   type CustomerRecord,
   type DiningTable,
   type FeedbackEntry,
   type HistoricalDaySale,
+  type Invoice,
+  type InvoiceLineItem,
+  InvoiceStatus,
   type MenuCategory,
   type MenuItem,
   type Order,
   type OrderItem,
   type Payment,
+  type PrinterConfig,
   type Restaurant,
   type StaffMember,
+  type TableBillPreview,
 } from '../types/restaurant.ts';
-import { calculateOrderTotals, formatOrderNumber, fromMinorUnits, getBusinessDateKey, toMinorUnits } from './money.ts';
+import {
+  calculateInvoiceTotals,
+  calculateOrderTotals,
+  formatInvoiceNumber,
+  formatOrderNumber,
+  fromMinorUnits,
+  getBusinessDateKey,
+  getFiscalYearCode,
+  toMinorUnits,
+} from './money.ts';
 
 const STORAGE_KEY = 'restaurant_os_live_v2';
 const SYNC_CHANNEL = 'restaurant_os_live_sync';
@@ -78,6 +94,10 @@ interface DemoDb {
   auditLogs: AuditLogEntry[];
   historicalSales: Record<string, HistoricalDaySale[]>;
   orderSeq: number;
+  billingSettings: Record<string, BillingSettings>;
+  printerConfigs: Record<string, PrinterConfig>;
+  invoices: Invoice[];
+  invoiceSeq: Record<string, number>;
 }
 
 function minutesAgoIso(mins: number): string {
@@ -235,6 +255,191 @@ function createInitialDemoDb(): DemoDb {
     [bombayBistroId]: [],
   };
 
+  const nowIso = new Date().toISOString();
+  const fiscalYear = getFiscalYearCode();
+  const businessDate = getBusinessDateKey();
+
+  const billingSettings: Record<string, BillingSettings> = {
+    [spiceGardenId]: {
+      restaurantId: spiceGardenId,
+      paperWidth: '80mm',
+      legalName: 'Spice Garden Hospitality Pvt. Ltd.',
+      address: 'Block B-14, Inner Circle, Connaught Place, New Delhi 110001',
+      phone: '+91 11 4100 8820',
+      email: 'billing@spicegarden.demo',
+      gstin: '07AABCS1429B1Z1',
+      taxLabel: 'GST',
+      taxRate: 5,
+      splitGst: true,
+      taxInclusive: false,
+      serviceChargeRate: 0,
+      invoicePrefix: 'INV',
+      invoiceWorkflowMode: 'PAID_ONLY',
+      footerMessage: 'Thank you for dining at Spice Garden! Visit again soon.',
+      showLogo: true,
+      showGstin: true,
+      showOrderRefs: true,
+      showTaxBreakdown: true,
+      showPaymentDetails: true,
+      compactMode: false,
+      autoPrintOnPayment: false,
+      updatedAt: nowIso,
+    },
+    [bombayBistroId]: {
+      restaurantId: bombayBistroId,
+      paperWidth: '58mm',
+      legalName: 'Bombay Bistro Foods LLP',
+      address: '16th Road, Pali Hill, Bandra West, Mumbai 400050',
+      phone: '+91 22 2600 4412',
+      email: 'accounts@bombaybistro.demo',
+      gstin: '27AADCB2230M1Z2',
+      taxLabel: 'GST',
+      taxRate: 5,
+      splitGst: true,
+      taxInclusive: false,
+      serviceChargeRate: 0,
+      invoicePrefix: 'BB',
+      invoiceWorkflowMode: 'PAID_ONLY',
+      footerMessage: 'Thank you for visiting Bombay Bistro!',
+      showLogo: true,
+      showGstin: true,
+      showOrderRefs: true,
+      showTaxBreakdown: true,
+      showPaymentDetails: true,
+      compactMode: true,
+      autoPrintOnPayment: false,
+      updatedAt: nowIso,
+    },
+  };
+
+  const printerConfigs: Record<string, PrinterConfig> = {
+    [spiceGardenId]: {
+      restaurantId: spiceGardenId,
+      printerName: 'Counter Thermal RP-80 (Demo)',
+      connectionType: 'BROWSER',
+      bridgeUrl: 'http://127.0.0.1:9100/print',
+      paperWidth: '80mm',
+      encoding: 'UTF-8',
+      printDensity: 8,
+      autoPrint: false,
+      cutPaper: true,
+      openCashDrawer: false,
+      copies: 1,
+      updatedAt: nowIso,
+    },
+    [bombayBistroId]: {
+      restaurantId: bombayBistroId,
+      printerName: 'Bandra Mini 58mm (Demo)',
+      connectionType: 'BROWSER',
+      bridgeUrl: 'http://127.0.0.1:9100/print',
+      paperWidth: '58mm',
+      encoding: 'UTF-8',
+      printDensity: 9,
+      autoPrint: false,
+      cutPaper: true,
+      openCashDrawer: false,
+      copies: 1,
+      updatedAt: nowIso,
+    },
+  };
+
+  const seedOrdItems = [
+    { menuItemId: 'item_paneer_tikka', name: 'Paneer Tikka', unitPrice: 220, quantity: 2, isVeg: true, station: KitchenStation.TANDOOR },
+    { menuItemId: 'item_dal_makhani', name: 'Dal Makhani', unitPrice: 190, quantity: 1, isVeg: true, station: KitchenStation.MAIN },
+    { menuItemId: 'item_masala_chai', name: 'Masala Chai', unitPrice: 30, quantity: 2, isVeg: true, station: KitchenStation.BEVERAGE },
+  ];
+  const st1 = calculateInvoiceTotals(seedOrdItems, { taxRatePercent: 5, splitGst: true });
+  orders.push({
+    id: 'ord_demo_sg_1001',
+    restaurantId: spiceGardenId,
+    orderNumber: 'SG-0901',
+    sequenceNumber: 901,
+    businessDate,
+    tableId: 'tbl_sg_1',
+    tableNumber: 1,
+    tableLabel: 'Window 1',
+    source: OrderSource.QR,
+    createdBy: 'Guest (QR)',
+    items: seedOrdItems,
+    subtotal: st1.subtotal,
+    tax: st1.taxTotal,
+    discount: 0,
+    total: st1.grandTotal,
+    status: OrderStatus.COMPLETED,
+    paymentStatus: PaymentStatus.PAID,
+    paymentMethod: PaymentMethod.UPI,
+    paymentReference: 'UPI-418920',
+    archived: false,
+    history: [{ status: OrderStatus.COMPLETED, changedBy: 'Priya Sharma', at: minutesAgoIso(120) }],
+    createdAt: minutesAgoIso(140),
+    updatedAt: minutesAgoIso(120),
+  });
+  const invoices: Invoice[] = [
+    {
+      id: 'inv_sg_seed_9a4c2f81b3e7',
+      restaurantId: spiceGardenId,
+      invoiceNumber: formatInvoiceNumber('spice-garden', 'INV', 1, fiscalYear),
+      sequenceNumber: 1,
+      fiscalYear,
+      status: InvoiceStatus.FINALIZED,
+      isProforma: false,
+      isTableSessionBill: false,
+      tableId: 'tbl_sg_1',
+      tableNumber: 1,
+      tableLabel: 'Window 1',
+      orderIds: ['ord_demo_sg_1001'],
+      orderNumbers: ['SG-0901'],
+      items: seedOrdItems.map((l) => ({
+        menuItemId: l.menuItemId,
+        name: l.name,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        lineTotal: l.unitPrice * l.quantity,
+        orderNumber: 'SG-0901',
+      })),
+      subtotal: st1.subtotal,
+      discountAmount: 0,
+      taxableAmount: st1.taxableAmount,
+      serviceCharge: 0,
+      cgst: st1.cgst,
+      sgst: st1.sgst,
+      taxTotal: st1.taxTotal,
+      taxRate: 5,
+      taxInclusive: false,
+      roundingAdjustment: 0,
+      grandTotal: st1.grandTotal,
+      paymentMethod: PaymentMethod.UPI,
+      paymentStatus: PaymentStatus.PAID,
+      paymentReference: 'UPI-418920',
+      paidAt: minutesAgoIso(120),
+      snapshot: {
+        legalName: billingSettings[spiceGardenId].legalName,
+        displayName: 'Spice Garden',
+        address: billingSettings[spiceGardenId].address,
+        phone: billingSettings[spiceGardenId].phone,
+        email: billingSettings[spiceGardenId].email,
+        gstin: billingSettings[spiceGardenId].gstin,
+        footerMessage: billingSettings[spiceGardenId].footerMessage,
+        paperWidth: '80mm',
+        taxLabel: 'GST',
+        splitGst: true,
+        showLogo: true,
+        showGstin: true,
+        showOrderRefs: true,
+        showTaxBreakdown: true,
+        showPaymentDetails: true,
+        compactMode: false,
+        currencySymbol: '₹',
+      },
+      printCount: 1,
+      lastPrintedAt: minutesAgoIso(119),
+      lastPrintedBy: 'Neha Kapoor',
+      issuedBy: 'Neha Kapoor',
+      issuedAt: minutesAgoIso(120),
+      updatedAt: minutesAgoIso(119),
+    },
+  ];
+
   return {
     restaurants,
     staff,
@@ -248,13 +453,30 @@ function createInitialDemoDb(): DemoDb {
     auditLogs,
     historicalSales,
     orderSeq: 1001,
+    billingSettings,
+    printerConfigs,
+    invoices,
+    invoiceSeq: { [`${spiceGardenId}:${fiscalYear}`]: 1 },
   };
 }
 
 function loadDb(): DemoDb {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as DemoDb;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DemoDb>;
+      if (parsed && Array.isArray(parsed.restaurants)) {
+        const fallback = createInitialDemoDb();
+        return {
+          ...fallback,
+          ...parsed,
+          billingSettings: parsed.billingSettings || fallback.billingSettings,
+          printerConfigs: parsed.printerConfigs || fallback.printerConfigs,
+          invoices: Array.isArray(parsed.invoices) ? parsed.invoices : fallback.invoices,
+          invoiceSeq: parsed.invoiceSeq || fallback.invoiceSeq,
+        } as DemoDb;
+      }
+    }
   } catch {
     // ignore storage errors
   }
@@ -1031,6 +1253,429 @@ export async function handleStaticDemoRequest<T>(
     rest.status = body.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
     saveDb(db);
     return { restaurant: rest } as T;
+  }
+
+  // --- POS BILLING & THERMAL PRINTING ---
+  const getSettings = (restId: string): BillingSettings => {
+    if (!db.billingSettings[restId]) {
+      const rest = db.restaurants.find((r) => r.id === restId) || db.restaurants[0];
+      db.billingSettings[restId] = {
+        restaurantId: restId,
+        paperWidth: '80mm',
+        legalName: rest.name,
+        address: rest.address,
+        phone: rest.phone,
+        email: rest.email,
+        taxLabel: 'GST',
+        taxRate: rest.taxRate,
+        splitGst: true,
+        taxInclusive: false,
+        serviceChargeRate: 0,
+        invoicePrefix: 'INV',
+        invoiceWorkflowMode: 'PAID_ONLY',
+        footerMessage: 'Thank you for dining with us!',
+        showLogo: true,
+        showGstin: true,
+        showOrderRefs: true,
+        showTaxBreakdown: true,
+        showPaymentDetails: true,
+        compactMode: false,
+        autoPrintOnPayment: false,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return db.billingSettings[restId];
+  };
+
+  const getPrinter = (restId: string): PrinterConfig => {
+    if (!db.printerConfigs[restId]) {
+      db.printerConfigs[restId] = {
+        restaurantId: restId,
+        printerName: 'Default Thermal Printer',
+        connectionType: 'BROWSER',
+        bridgeUrl: 'http://127.0.0.1:9100/print',
+        paperWidth: getSettings(restId).paperWidth,
+        encoding: 'UTF-8',
+        printDensity: 8,
+        autoPrint: false,
+        cutPaper: true,
+        openCashDrawer: false,
+        copies: 1,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return db.printerConfigs[restId];
+  };
+
+  const getInvoicedOrderSet = (restId: string) => {
+    const s = new Set<string>();
+    for (const inv of db.invoices) {
+      if (inv.restaurantId === restId && inv.status === InvoiceStatus.FINALIZED && !inv.isProforma) {
+        for (const oid of inv.orderIds) s.add(oid);
+      }
+    }
+    return s;
+  };
+
+  const nextInvSeq = (restId: string, fy: string) => {
+    const key = `${restId}:${fy}`;
+    const cur =
+      db.invoiceSeq[key] ??
+      db.invoices
+        .filter((i) => i.restaurantId === restId && i.fiscalYear === fy)
+        .reduce((m, i) => Math.max(m, i.sequenceNumber), 0);
+    const next = cur + 1;
+    db.invoiceSeq[key] = next;
+    return next;
+  };
+
+  if (pathname === '/api/billing/settings' && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    return { settings: getSettings(restId) } as T;
+  }
+  if (pathname === '/api/billing/settings' && method === 'PUT') {
+    const restId = resolveRestId(db, session, url);
+    const updated = { ...getSettings(restId), ...body, restaurantId: restId, updatedAt: new Date().toISOString() } as BillingSettings;
+    db.billingSettings[restId] = updated;
+    const rest = db.restaurants.find((r) => r.id === restId);
+    if (rest) rest.taxRate = updated.taxRate;
+    saveDb(db);
+    return { settings: updated } as T;
+  }
+  if (pathname === '/api/billing/printer' && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    return { printer: getPrinter(restId) } as T;
+  }
+  if (pathname === '/api/billing/printer' && method === 'PUT') {
+    const restId = resolveRestId(db, session, url);
+    const updated = { ...getPrinter(restId), ...body, restaurantId: restId, updatedAt: new Date().toISOString() } as PrinterConfig;
+    db.printerConfigs[restId] = updated;
+    saveDb(db);
+    return { printer: updated } as T;
+  }
+  if (pathname === '/api/billing/summary' && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    const todayKey = getBusinessDateKey();
+    const invs = db.invoices.filter((i) => i.restaurantId === restId);
+    const todayFinal = invs.filter((i) => i.status === InvoiceStatus.FINALIZED && !i.isProforma && getBusinessDateKey(new Date(i.issuedAt)) === todayKey);
+    const todayCred = invs.filter((i) => i.status === InvoiceStatus.CREDIT_NOTE && getBusinessDateKey(new Date(i.issuedAt)) === todayKey);
+    const invoicedSet = getInvoicedOrderSet(restId);
+    const unpaid = db.orders.filter(
+      (o) =>
+        o.restaurantId === restId &&
+        !o.archived &&
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.REJECTED &&
+        o.paymentStatus !== PaymentStatus.PAID &&
+        !invoicedSet.has(o.id)
+    );
+    const summary: BillingSummary = {
+      dailyInvoicedSales: roundMoney(todayFinal.reduce((s, i) => s + i.grandTotal, 0) + todayCred.reduce((s, i) => s + i.grandTotal, 0)),
+      dailyTaxCollected: roundMoney(todayFinal.reduce((s, i) => s + i.taxTotal, 0) + todayCred.reduce((s, i) => s + i.taxTotal, 0)),
+      dailyCreditNotes: roundMoney(Math.abs(todayCred.reduce((s, i) => s + i.grandTotal, 0))),
+      finalizedCount: invs.filter((i) => i.status === InvoiceStatus.FINALIZED && !i.isProforma).length,
+      voidedCount: invs.filter((i) => i.status === InvoiceStatus.VOIDED).length,
+      proformaCount: invs.filter((i) => i.status === InvoiceStatus.FINALIZED && i.isProforma).length,
+      unpaidBillsCount: unpaid.length,
+      unpaidBillsTotal: roundMoney(unpaid.reduce((s, o) => s + o.total, 0)),
+    };
+    return { summary } as T;
+  }
+
+  if (pathname === '/api/billing/invoices' && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    let list = db.invoices.filter((i) => i.restaurantId === restId);
+    const q = (url.searchParams.get('search') || '').trim().toLowerCase();
+    const status = url.searchParams.get('status') || 'ALL';
+    const payStatus = url.searchParams.get('paymentStatus') || 'ALL';
+    const date = url.searchParams.get('date') || '';
+    if (status !== 'ALL') list = list.filter((i) => i.status === status);
+    if (payStatus !== 'ALL') list = list.filter((i) => i.paymentStatus === payStatus);
+    if (date) list = list.filter((i) => i.issuedAt.slice(0, 10) === date);
+    if (q) {
+      list = list.filter(
+        (i) =>
+          i.invoiceNumber.toLowerCase().includes(q) ||
+          String(i.tableNumber).includes(q) ||
+          i.orderNumbers.some((n) => n.toLowerCase().includes(q))
+      );
+    }
+    return { invoices: list.sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)) } as T;
+  }
+
+  const tblBillPrevMatch = pathname.match(/^\/api\/billing\/tables\/([^/]+)\/preview$/);
+  if (tblBillPrevMatch && method === 'GET') {
+    const restId = resolveRestId(db, session, url);
+    const table = db.tables.find((t) => t.id === tblBillPrevMatch[1] && t.restaurantId === restId);
+    if (!table) throw new Error('Table not found.');
+    const settings = getSettings(restId);
+    const invoicedSet = getInvoicedOrderSet(restId);
+    const sessionOrders = db.orders.filter(
+      (o) =>
+        o.restaurantId === restId &&
+        o.tableId === table.id &&
+        !o.archived &&
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.REJECTED
+    );
+    const eligible = sessionOrders.filter((o) => !invoicedSet.has(o.id));
+    const items: InvoiceLineItem[] = eligible.flatMap((ord) =>
+      ord.items.map((it) => ({
+        menuItemId: it.menuItemId,
+        name: it.name,
+        quantity: it.quantity,
+        unitPrice: it.unitPrice,
+        lineTotal: roundMoney(it.unitPrice * it.quantity),
+        orderNumber: ord.orderNumber,
+      }))
+    );
+    const totals = calculateInvoiceTotals(items, {
+      taxRatePercent: settings.taxRate,
+      discountAmount: Number(url.searchParams.get('discountAmount') || 0) || undefined,
+      discountPercent: Number(url.searchParams.get('discountPercent') || 0) || undefined,
+      serviceChargeRate: settings.serviceChargeRate,
+      taxInclusive: settings.taxInclusive,
+      splitGst: settings.splitGst,
+    });
+    const preview: TableBillPreview = {
+      table,
+      orders: eligible,
+      items,
+      ...totals,
+      taxRate: settings.taxRate,
+      taxInclusive: settings.taxInclusive,
+      allPaid: eligible.length > 0 && eligible.every((o) => o.paymentStatus === PaymentStatus.PAID),
+      eligibleOrderIds: eligible.map((o) => o.id),
+      alreadyInvoicedOrderIds: sessionOrders.filter((o) => invoicedSet.has(o.id)).map((o) => o.id),
+    };
+    return { preview, settings } as T;
+  }
+
+  const tblBillPayMatch = pathname.match(/^\/api\/billing\/tables\/([^/]+)\/confirm-payment$/);
+  if (tblBillPayMatch && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const table = db.tables.find((t) => t.id === tblBillPayMatch[1] && t.restaurantId === restId);
+    if (!table) throw new Error('Table not found.');
+    const invoicedSet = getInvoicedOrderSet(restId);
+    const eligible = db.orders.filter(
+      (o) =>
+        o.restaurantId === restId &&
+        o.tableId === table.id &&
+        !o.archived &&
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.REJECTED &&
+        !invoicedSet.has(o.id)
+    );
+    if (!eligible.length) throw new Error('No un-invoiced active orders found for this table.');
+    const payMethod = (body.method as PaymentMethod) || PaymentMethod.CASH;
+    const confirmed = !(payMethod === PaymentMethod.UPI && body.confirmReceived === false);
+    const nextStatus = confirmed ? PaymentStatus.PAID : PaymentStatus.PENDING;
+    const ref = String(body.reference || `${payMethod}-${Math.floor(100000 + Math.random() * 899999)}`);
+    const nowIso = new Date().toISOString();
+    const payments: Payment[] = [];
+    for (const ord of eligible) {
+      ord.paymentMethod = payMethod;
+      ord.paymentStatus = nextStatus;
+      ord.paymentReference = ref;
+      ord.updatedAt = nowIso;
+      if (confirmed) {
+        const pay: Payment = {
+          id: randToken('pay'),
+          restaurantId: restId,
+          orderId: ord.id,
+          orderNumber: ord.orderNumber,
+          tableNumber: ord.tableNumber,
+          method: payMethod,
+          amount: ord.total,
+          status: 'CAPTURED',
+          idempotencyKey: `${String(body.idempotencyKey || randToken('tp'))}_${ord.id}`,
+          reference: ref,
+          createdAt: nowIso,
+        };
+        db.payments.unshift(pay);
+        payments.push(pay);
+      }
+    }
+    saveDb(db);
+    return { table, orders: eligible, payments, paymentStatus: nextStatus, duplicate: false } as T;
+  }
+
+  if (pathname === '/api/billing/invoices' && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const rest = db.restaurants.find((r) => r.id === restId) || db.restaurants[0];
+    const settings = getSettings(restId);
+    const invoicedSet = getInvoicedOrderSet(restId);
+    const idemKey = body.idempotencyKey ? String(body.idempotencyKey) : undefined;
+    if (idemKey) {
+      const prior = db.invoices.find((i) => i.restaurantId === restId && i.idempotencyKey === idemKey);
+      if (prior) return { invoice: prior, duplicate: true } as T;
+    }
+
+    let targets: Order[] = [];
+    if (body.tableId) {
+      targets = db.orders.filter(
+        (o) =>
+          o.restaurantId === restId &&
+          o.tableId === String(body.tableId) &&
+          !o.archived &&
+          o.status !== OrderStatus.CANCELLED &&
+          o.status !== OrderStatus.REJECTED &&
+          !invoicedSet.has(o.id)
+      );
+    } else if (Array.isArray(body.orderIds)) {
+      for (const id of body.orderIds as string[]) {
+        const ord = db.orders.find((o) => o.id === id && o.restaurantId === restId);
+        if (!ord) throw new Error('Order not found.');
+        if (invoicedSet.has(ord.id)) throw new Error(`Order ${ord.orderNumber} already has a finalized tax invoice.`);
+        targets.push(ord);
+      }
+    }
+    if (!targets.length) throw new Error('No eligible orders selected.');
+    const allPaid = targets.every((o) => o.paymentStatus === PaymentStatus.PAID);
+    if (!allPaid && settings.invoiceWorkflowMode !== 'ALLOW_UNPAID_PROFORMA') {
+      throw new Error('Payment must be confirmed before issuing a final tax invoice.');
+    }
+    const isProforma = !allPaid;
+    const items: InvoiceLineItem[] = targets.flatMap((ord) =>
+      ord.items.map((it) => ({
+        menuItemId: it.menuItemId,
+        name: it.name,
+        quantity: it.quantity,
+        unitPrice: it.unitPrice,
+        lineTotal: roundMoney(it.unitPrice * it.quantity),
+        orderNumber: ord.orderNumber,
+      }))
+    );
+    const totals = calculateInvoiceTotals(items, {
+      taxRatePercent: settings.taxRate,
+      discountAmount: Number(body.discountAmount || 0) || undefined,
+      discountPercent: Number(body.discountPercent || 0) || undefined,
+      serviceChargeRate: settings.serviceChargeRate,
+      taxInclusive: settings.taxInclusive,
+      splitGst: settings.splitGst,
+    });
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const fy = getFiscalYearCode(now);
+    const seq = nextInvSeq(restId, fy);
+    const inv: Invoice = {
+      id: randToken('inv'),
+      restaurantId: restId,
+      invoiceNumber: formatInvoiceNumber(rest.slug, isProforma ? 'PRO' : settings.invoicePrefix, seq, fy),
+      sequenceNumber: seq,
+      fiscalYear: fy,
+      status: InvoiceStatus.FINALIZED,
+      isProforma,
+      isTableSessionBill: Boolean(body.tableId || targets.length > 1),
+      tableId: targets[0].tableId,
+      tableNumber: targets[0].tableNumber,
+      tableLabel: targets[0].tableLabel,
+      orderIds: targets.map((o) => o.id),
+      orderNumbers: targets.map((o) => o.orderNumber),
+      items,
+      ...totals,
+      discountLabel: body.discountLabel ? String(body.discountLabel) : undefined,
+      taxRate: settings.taxRate,
+      taxInclusive: settings.taxInclusive,
+      paymentMethod: targets.find((o) => o.paymentMethod)?.paymentMethod,
+      paymentStatus: allPaid ? PaymentStatus.PAID : targets[0].paymentStatus,
+      paymentReference: targets.find((o) => o.paymentReference)?.paymentReference,
+      paidAt: allPaid ? nowIso : undefined,
+      snapshot: {
+        legalName: settings.legalName,
+        displayName: rest.name,
+        address: settings.address,
+        phone: settings.phone,
+        email: settings.email,
+        gstin: settings.gstin,
+        logoDataUrl: settings.logoDataUrl,
+        footerMessage: settings.footerMessage,
+        paperWidth: settings.paperWidth,
+        taxLabel: settings.taxLabel,
+        splitGst: settings.splitGst,
+        showLogo: settings.showLogo,
+        showGstin: settings.showGstin,
+        showOrderRefs: settings.showOrderRefs,
+        showTaxBreakdown: settings.showTaxBreakdown,
+        showPaymentDetails: settings.showPaymentDetails,
+        compactMode: settings.compactMode,
+        currencySymbol: rest.currencySymbol,
+      },
+      printCount: 0,
+      idempotencyKey: idemKey,
+      issuedBy: actorName,
+      issuedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    db.invoices.unshift(inv);
+    if (!isProforma && allPaid) {
+      const tbl = db.tables.find((t) => t.id === inv.tableId);
+      if (tbl) tbl.status = TableStatus.AVAILABLE;
+    }
+    saveDb(db);
+    return { invoice: inv, duplicate: false } as T;
+  }
+
+  const invPrintMatch = pathname.match(/^\/api\/billing\/invoices\/([^/]+)\/print$/);
+  if (invPrintMatch && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const inv = db.invoices.find((i) => i.id === invPrintMatch[1] && i.restaurantId === restId);
+    if (!inv) throw new Error('Invoice not found.');
+    const isReprint = inv.printCount > 0;
+    inv.printCount += 1;
+    inv.lastPrintedAt = new Date().toISOString();
+    inv.lastPrintedBy = actorName;
+    inv.updatedAt = inv.lastPrintedAt;
+    saveDb(db);
+    return { invoice: inv, isReprint } as T;
+  }
+
+  const invVoidMatch = pathname.match(/^\/api\/billing\/invoices\/([^/]+)\/void$/);
+  if (invVoidMatch && method === 'POST') {
+    const restId = resolveRestId(db, session, url);
+    const rest = db.restaurants.find((r) => r.id === restId) || db.restaurants[0];
+    const inv = db.invoices.find((i) => i.id === invVoidMatch[1] && i.restaurantId === restId);
+    if (!inv) throw new Error('Invoice not found.');
+    if (inv.status !== InvoiceStatus.FINALIZED) throw new Error('Only finalized invoices can be voided.');
+    const now = new Date();
+    const nowIso = now.toISOString();
+    inv.status = InvoiceStatus.VOIDED;
+    inv.voidReason = String(body.reason || 'Voided by admin');
+    inv.voidedAt = nowIso;
+    inv.voidedBy = actorName;
+    inv.updatedAt = nowIso;
+    let creditNote: Invoice | undefined;
+    if (body.issueCreditNote !== false && !inv.isProforma) {
+      const fy = getFiscalYearCode(now);
+      const seq = nextInvSeq(restId, fy);
+      creditNote = {
+        ...inv,
+        id: randToken('inv'),
+        invoiceNumber: formatInvoiceNumber(rest.slug, 'CN', seq, fy),
+        sequenceNumber: seq,
+        fiscalYear: fy,
+        status: InvoiceStatus.CREDIT_NOTE,
+        subtotal: -Math.abs(inv.subtotal),
+        discountAmount: -Math.abs(inv.discountAmount),
+        taxableAmount: -Math.abs(inv.taxableAmount),
+        serviceCharge: -Math.abs(inv.serviceCharge),
+        cgst: -Math.abs(inv.cgst),
+        sgst: -Math.abs(inv.sgst),
+        taxTotal: -Math.abs(inv.taxTotal),
+        grandTotal: -Math.abs(inv.grandTotal),
+        paymentStatus: PaymentStatus.REFUNDED,
+        creditNoteForInvoiceId: inv.id,
+        creditNoteInvoiceNumber: inv.invoiceNumber,
+        printCount: 0,
+        issuedBy: actorName,
+        issuedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.invoices.unshift(creditNote);
+      inv.creditNoteInvoiceNumber = creditNote.invoiceNumber;
+    }
+    saveDb(db);
+    return { invoice: inv, creditNote } as T;
   }
 
   throw new Error(`Endpoint not available in static demo mode: ${pathname}`);

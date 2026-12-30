@@ -11,6 +11,7 @@ import {
   Menu,
   Moon,
   Plus,
+  Receipt,
   Settings,
   Sun,
   Trash2,
@@ -50,12 +51,15 @@ import {
 import { AdminOrdersSection } from './admin/AdminOrdersSection.tsx';
 import { AdminOverviewSection } from './admin/AdminOverviewSection.tsx';
 import { AdminTablesQRSection } from './admin/AdminTablesQRSection.tsx';
+import { BillingDashboardSection } from './billing/BillingDashboardSection.tsx';
+import { TableBillModal } from './billing/TableBillModal.tsx';
 import { PWAInstallButton } from './shared/PWAInstallButton.tsx';
 import { formatTimeAgo, VegIndicator } from './shared/StatusLabels.tsx';
 
 type AdminSection =
   | 'dashboard'
   | 'orders'
+  | 'billing'
   | 'menu'
   | 'categories'
   | 'tables'
@@ -94,7 +98,22 @@ export function AdminDashboard({
   isDark,
   onToggleTheme,
 }: AdminDashboardProps) {
-  const [section, setSection] = useState<AdminSection>('dashboard');
+  const isSuperAdmin = session.user.role === UserRole.SUPER_ADMIN;
+  const isCashier = session.user.role === UserRole.CASHIER;
+  const readBillingTabFromUrl = (): 'invoices' | 'tables' | 'settings' | 'printer' => {
+    const params = new URLSearchParams(window.location.search);
+    const t = params.get('tab');
+    if (t === 'tables' || t === 'settings' || t === 'printer') return t;
+    return 'invoices';
+  };
+  const [section, setSection] = useState<AdminSection>(() => {
+    if (window.location.pathname.startsWith('/admin/billing')) return 'billing';
+    return session.user.role === UserRole.CASHIER ? 'orders' : 'dashboard';
+  });
+  const [billingInitialTab, setBillingInitialTab] = useState<'invoices' | 'tables' | 'settings' | 'printer'>(
+    () => readBillingTabFromUrl()
+  );
+  const [billModalTable, setBillModalTable] = useState<DiningTable | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [activeRestaurantId, setActiveRestaurantId] = useState(session.user.restaurantId);
   const [data, setData] = useState<AdminOverviewPayload | null>(null);
@@ -132,12 +151,32 @@ export function AdminDashboard({
   const [tenantLocation, setTenantLocation] = useState('');
   const [tenantPlan, setTenantPlan] = useState<'STARTER' | 'GROWTH' | 'ENTERPRISE'>('GROWTH');
 
-  const isSuperAdmin = session.user.role === UserRole.SUPER_ADMIN;
-  const isCashier = session.user.role === UserRole.CASHIER;
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
 
+  const selectSection = useCallback((next: AdminSection) => {
+    setSection(next);
+    setMobileNavOpen(false);
+    const targetPath = next === 'billing' ? '/admin/billing' : '/admin';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+  }, []);
+
   useEffect(() => {
-    if (isCashier && section !== 'orders' && section !== 'payments') {
+    const onPop = () => {
+      if (window.location.pathname.startsWith('/admin/billing')) {
+        setSection('billing');
+        setBillingInitialTab(readBillingTabFromUrl());
+      } else if (window.location.pathname.startsWith('/admin')) {
+        setSection((prev) => (prev === 'billing' ? (isCashier ? 'orders' : 'dashboard') : prev));
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [isCashier]);
+
+  useEffect(() => {
+    if (isCashier && section !== 'orders' && section !== 'billing' && section !== 'payments') {
       setSection('orders');
     }
   }, [isCashier, section]);
@@ -691,11 +730,13 @@ export function AdminDashboard({
   const navItems: Array<{ key: AdminSection; label: string; icon: typeof LayoutDashboard }> = isCashier
     ? [
         { key: 'orders', label: 'Orders', icon: ClipboardList },
+        { key: 'billing', label: 'Billing', icon: Receipt },
         { key: 'payments', label: 'Payments', icon: CreditCard },
       ]
     : [
         { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
         { key: 'orders', label: 'Orders', icon: ClipboardList },
+        { key: 'billing', label: 'Billing', icon: Receipt },
         { key: 'menu', label: 'Menu', icon: UtensilsCrossed },
         { key: 'categories', label: 'Categories', icon: FolderKanban },
         { key: 'tables', label: 'Tables', icon: LayoutGrid },
@@ -769,10 +810,7 @@ export function AdminDashboard({
               <button
                 key={n.key}
                 type="button"
-                onClick={() => {
-                  setSection(n.key);
-                  setMobileNavOpen(false);
-                }}
+                onClick={() => selectSection(n.key)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
                   active
                     ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
@@ -825,7 +863,7 @@ export function AdminDashboard({
             </button>
             <div className="min-w-0">
               <h1 className="font-display text-lg font-bold text-zinc-900 dark:text-zinc-100 capitalize truncate">
-                {section === 'tables' ? 'Tables' : section}
+                {section === 'tables' ? 'Tables' : section === 'billing' ? 'Billing & POS' : section}
               </h1>
               <p className="text-xs text-zinc-500 truncate">{data.restaurant.name} · {data.restaurant.location}</p>
             </div>
@@ -876,6 +914,32 @@ export function AdminDashboard({
               onArchiveToggle={toggleArchiveOrder}
               onDeleteOrder={handleDeleteOrder}
               onBulkArchive={handleBulkArchive}
+              onOpenBill={(ord) => {
+                const matched = data.tables.find((t) => t.id === ord.tableId) || {
+                  id: ord.tableId,
+                  restaurantId: ord.restaurantId,
+                  number: ord.tableNumber,
+                  label: ord.tableLabel,
+                  capacity: 4,
+                  status: 'OCCUPIED',
+                  qrToken: '',
+                  activeOrderCount: 1,
+                };
+                setBillModalTable(matched as DiningTable);
+              }}
+            />
+          )}
+
+          {section === 'billing' && (
+            <BillingDashboardSection
+              restaurant={data.restaurant}
+              tables={data.tables}
+              orders={data.orders}
+              userRole={session.user.role}
+              restaurantQs={qs}
+              initialTab={billingInitialTab}
+              onRefreshParent={loadOverview}
+              onToast={setToast}
             />
           )}
 
@@ -1143,13 +1207,21 @@ export function AdminDashboard({
           {section === 'payments' && (
             <div className="space-y-6">
               <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-x-auto">
-                <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
+                <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="font-display text-base font-bold">Payment ledger (Demo mode)</h2>
                     <p className="text-xs text-zinc-500">
                       Idempotent payment records separated from orders. Razorpay signature verification endpoint ready for test keys.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => selectSection('billing')}
+                    className="h-9 px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    <span>Open Billing &amp; Invoices</span>
+                  </button>
                 </div>
                 <table className="w-full text-sm text-left">
                   <thead className="border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500">
@@ -1488,6 +1560,17 @@ export function AdminDashboard({
             </div>
           </form>
         </div>
+      )}
+
+      {billModalTable && (
+        <TableBillModal
+          table={billModalTable}
+          restaurantQs={qs}
+          symbol={symbol}
+          onClose={() => setBillModalTable(null)}
+          onUpdated={() => void loadOverview()}
+          onToast={setToast}
+        />
       )}
     </div>
   );

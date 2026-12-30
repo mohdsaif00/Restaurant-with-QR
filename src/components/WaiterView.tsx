@@ -30,6 +30,7 @@ import {
   type Order,
   type Restaurant,
 } from '../types/restaurant.ts';
+import { TableBillModal } from './billing/TableBillModal.tsx';
 import {
   formatTimeAgo,
   OrderStatusText,
@@ -60,6 +61,7 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
   const [cart, setCart] = useState<Record<string, { item: MenuItem; qty: number }>>({});
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [billingTable, setBillingTable] = useState<DiningTable | null>(null);
   const [toast, setToast] = useState('');
 
   const loadData = useCallback(async () => {
@@ -350,8 +352,10 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
                 const openOrders = data.orders.filter(
                   (o) =>
                     o.tableId === t.id &&
+                    !o.archived &&
                     o.status !== OrderStatus.COMPLETED &&
-                    o.status !== OrderStatus.CANCELLED
+                    o.status !== OrderStatus.CANCELLED &&
+                    o.status !== OrderStatus.REJECTED
                 ).length;
 
                 return (
@@ -385,14 +389,24 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
                       </p>
                     </button>
                     {openOrders > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRequestBill(t.id)}
-                        className="mt-3 w-full h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800"
-                      >
-                        <Receipt className="w-3.5 h-3.5" />
-                        Request bill
-                      </button>
+                      <div className="mt-3 flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setBillingTable(t)}
+                          className="flex-1 h-9 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold inline-flex items-center justify-center gap-1 hover:opacity-90"
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
+                          Bill
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRequestBill(t.id)}
+                          title="Notify admin desk"
+                          className="h-9 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                        >
+                          Flag
+                        </button>
+                      </div>
                     )}
                   </div>
                 );
@@ -643,6 +657,16 @@ export function WaiterView({ session, onNavigate }: WaiterViewProps) {
           );
         })}
       </nav>
+
+      {billingTable && (
+        <TableBillModal
+          table={billingTable}
+          symbol={symbol}
+          onClose={() => setBillingTable(null)}
+          onUpdated={() => void loadData()}
+          onToast={setToast}
+        />
+      )}
     </div>
   );
 }

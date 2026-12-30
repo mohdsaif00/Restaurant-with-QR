@@ -8,8 +8,10 @@ import QRCode from 'qrcode';
 import { Server as SocketIOServer } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
 import {
+  billingSettingsSchema,
   bulkArchiveSchema,
   categorySchema,
+  createInvoiceSchema,
   createOrderSchema,
   createRestaurantSchema,
   demoPaymentSchema,
@@ -17,12 +19,15 @@ import {
   loginSchema,
   menuItemSchema,
   orderReasonSchema,
+  printerConfigSchema,
   restaurantSettingsSchema,
   staffSchema,
+  tableBillConfirmPaymentSchema,
   tablePatchSchema,
   tableSchema,
   updateOrderPaymentSchema,
   updateOrderStatusSchema,
+  voidInvoiceSchema,
 } from './src/lib/validation.ts';
 import { OrderSource, OrderStatus, UserRole } from './src/types/restaurant.ts';
 import {
@@ -42,6 +47,7 @@ import {
 import {
   archiveOrder,
   bulkArchiveOrders,
+  confirmTableSessionPayment,
   createOrderAuthoritative,
   createRestaurant,
   createTable,
@@ -50,38 +56,49 @@ import {
   deleteOrderSafe,
   deleteTable,
   findStaffByEmail,
+  generateInvoiceAuthoritative,
   getAnalytics,
   getAuditLogs,
+  getBillingSettings,
+  getBillingSummary,
   getCategories,
   getCustomers,
   getFeedback,
+  getInvoiceById,
   getMenuItems,
   getOrderById,
   getOrders,
   getPayments,
+  getPrinterConfig,
   getPublicMenuByToken,
   getPublicTableByNumber,
   getRestaurantById,
   getRestaurantBySlug,
   getRestaurants,
   getStaffMembers,
+  getTableBillPreview,
   getTablePublicDemoList,
   getTables,
   processDemoPayment,
+  queryInvoices,
   queryOrders,
+  recordInvoicePrint,
   regenerateTableQrToken,
   requestTableBill,
   resetDemoDatabase,
   resetTableSession,
   submitFeedback,
   toggleRestaurantStatus,
+  updateBillingSettings,
   updateOrderPayment,
   updateOrderStatus,
+  updatePrinterConfig,
   updateRestaurantSettings,
   updateTable,
   upsertCategory,
   upsertMenuItem,
   upsertStaffMember,
+  voidInvoiceControlled,
 } from './server/store.ts';
 
 dotenv.config();
@@ -1172,6 +1189,205 @@ async function startServer(): Promise<void> {
     }
     resetDemoDatabase();
     res.json({ ok: true });
+  });
+
+  // --- POS BILLING, INVOICES & THERMAL PRINTER CONFIG ---
+  const billingAccessRoles = requireRoles(
+    UserRole.WAITER,
+    UserRole.CASHIER,
+    UserRole.RESTAURANT_ADMIN,
+    UserRole.RESTAURANT_OWNER,
+    UserRole.SUPER_ADMIN
+  );
+
+  app.get('/api/billing/settings', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    res.json({ settings: getBillingSettings(restaurantId) });
+  });
+
+  app.put('/api/billing/settings', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const parsed = billingSettingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, parsed.error.issues[0]?.message || 'Invalid billing settings.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const settings = updateBillingSettings(
+      restaurantId,
+      parsed.data,
+      req.auth!.name,
+      req.auth!.role
+    );
+    res.json({ settings });
+  });
+
+  app.get('/api/billing/printer', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    res.json({ printer: getPrinterConfig(restaurantId) });
+  });
+
+  app.put('/api/billing/printer', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const parsed = printerConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, parsed.error.issues[0]?.message || 'Invalid printer configuration.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const printer = updatePrinterConfig(
+      restaurantId,
+      parsed.data,
+      req.auth!.name,
+      req.auth!.role
+    );
+    res.json({ printer });
+  });
+
+  app.get('/api/billing/summary', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    res.json({ summary: getBillingSummary(restaurantId) });
+  });
+
+  app.get('/api/billing/invoices', requireAuth, paymentRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const invoices = queryInvoices(restaurantId, {
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      date: typeof req.query.date === 'string' ? req.query.date : undefined,
+      paymentStatus:
+        typeof req.query.paymentStatus === 'string' ? req.query.paymentStatus : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+    });
+    res.json({ invoices });
+  });
+
+  app.get('/api/billing/invoices/:invoiceId', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const invoice = getInvoiceById(restaurantId, req.params.invoiceId);
+    if (!invoice) {
+      safeError(res, 404, 'Invoice not found.');
+      return;
+    }
+    res.json({ invoice });
+  });
+
+  app.post('/api/billing/invoices', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = createInvoiceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, parsed.error.issues[0]?.message || 'Invalid invoice request.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      const result = generateInvoiceAuthoritative(
+        restaurantId,
+        parsed.data,
+        req.auth!.name,
+        req.auth!.role
+      );
+      const restaurant = getRestaurantById(restaurantId);
+      if (restaurant && !result.duplicate) {
+        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', { id: result.invoice.tableId });
+      }
+      res.status(result.duplicate ? 200 : 201).json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Unable to generate invoice.';
+      const status = msg.includes('already has a finalized') ? 409 : 400;
+      safeError(res, status, msg);
+    }
+  });
+
+  app.post('/api/billing/invoices/:invoiceId/print', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const methodRaw = typeof req.body?.method === 'string' ? req.body.method.toUpperCase().slice(0, 24) : 'BROWSER';
+    try {
+      const result = recordInvoicePrint(
+        restaurantId,
+        req.params.invoiceId,
+        req.auth!.name,
+        req.auth!.role,
+        methodRaw
+      );
+      res.json(result);
+    } catch (error) {
+      safeError(res, 404, error instanceof Error ? error.message : 'Invoice not found.');
+    }
+  });
+
+  app.post('/api/billing/invoices/:invoiceId/void', requireAuth, adminOnly, (req: AuthenticatedRequest, res) => {
+    const parsed = voidInvoiceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, parsed.error.issues[0]?.message || 'Please provide a valid void reason.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      const result = voidInvoiceControlled(
+        restaurantId,
+        req.params.invoiceId,
+        parsed.data.reason,
+        parsed.data.issueCreditNote,
+        req.auth!.name,
+        req.auth!.role
+      );
+      res.json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Unable to void invoice.';
+      safeError(res, msg.toLowerCase().includes('not found') ? 404 : 400, msg);
+    }
+  });
+
+  app.get('/api/billing/tables/:tableId/preview', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    const discountAmount = req.query.discountAmount ? Number(req.query.discountAmount) : undefined;
+    const discountPercent = req.query.discountPercent ? Number(req.query.discountPercent) : undefined;
+    try {
+      const preview = getTableBillPreview(restaurantId, req.params.tableId, {
+        discountAmount: Number.isFinite(discountAmount) ? discountAmount : undefined,
+        discountPercent: Number.isFinite(discountPercent) ? discountPercent : undefined,
+      });
+      res.json({ preview, settings: getBillingSettings(restaurantId) });
+    } catch (error) {
+      safeError(res, 404, error instanceof Error ? error.message : 'Table not found.');
+    }
+  });
+
+  app.post('/api/billing/tables/:tableId/confirm-payment', requireAuth, billingAccessRoles, (req: AuthenticatedRequest, res) => {
+    const parsed = tableBillConfirmPaymentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      safeError(res, 400, parsed.error.issues[0]?.message || 'Invalid table payment payload.');
+      return;
+    }
+    const restaurantId = getScopedRestaurantId(req, res);
+    if (!restaurantId) return;
+    try {
+      const result = confirmTableSessionPayment(
+        restaurantId,
+        req.params.tableId,
+        parsed.data,
+        req.auth!.name,
+        req.auth!.role
+      );
+      const restaurant = getRestaurantById(restaurantId);
+      if (restaurant) {
+        for (const o of result.orders) {
+          io.to(`restaurant:${restaurant.slug}`).emit('order:status_changed', o);
+        }
+        io.to(`restaurant:${restaurant.slug}`).emit('table:updated', result.table);
+      }
+      res.json(result);
+    } catch (error) {
+      safeError(res, 400, error instanceof Error ? error.message : 'Unable to confirm table payment.');
+    }
   });
 
   // --- SUPER ADMIN ---

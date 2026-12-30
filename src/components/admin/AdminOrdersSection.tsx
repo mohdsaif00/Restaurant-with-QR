@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Archive, ArchiveRestore, Eye, Search, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Eye, Receipt, Search, Trash2, X } from 'lucide-react';
 import {
   formatCurrency,
   OrderStatus,
@@ -30,6 +30,7 @@ interface AdminOrdersSectionProps {
   onArchiveToggle: (order: Order, archived: boolean) => Promise<void>;
   onDeleteOrder: (order: Order) => Promise<void>;
   onBulkArchive: (orderIds: string[]) => Promise<void>;
+  onOpenBill?: (order: Order) => void;
 }
 
 const STATUS_TABS: Array<{ key: StatusTab; label: string }> = [
@@ -51,6 +52,7 @@ export function AdminOrdersSection({
   onArchiveToggle,
   onDeleteOrder,
   onBulkArchive,
+  onOpenBill,
 }: AdminOrdersSectionProps) {
   const [statusTab, setStatusTab] = useState<StatusTab>('ACTIVE');
   const [tableFilter, setTableFilter] = useState<string>('ALL');
@@ -366,6 +368,20 @@ export function AdminOrdersSection({
                           <Eye className="w-3 h-3" />
                           <span>View</span>
                         </button>
+                        {onOpenBill &&
+                          !ord.archived &&
+                          ord.status !== OrderStatus.CANCELLED &&
+                          ord.status !== OrderStatus.REJECTED && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBill(ord)}
+                              title="Open table bill / thermal receipt"
+                              className="h-7 px-2 rounded border border-orange-300 dark:border-orange-800 text-orange-700 dark:text-orange-300 text-xs font-medium inline-flex items-center gap-1 hover:bg-orange-50 dark:hover:bg-orange-950/30"
+                            >
+                              <Receipt className="w-3 h-3" />
+                              <span>Bill</span>
+                            </button>
+                          )}
 
                         {canChangeKitchenStatus && ord.status === OrderStatus.PENDING && (
                           <>

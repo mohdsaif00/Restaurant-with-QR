@@ -286,3 +286,169 @@ export function formatCurrency(amount: number, symbol = '₹'): string {
     maximumFractionDigits: 2,
   })}`;
 }
+
+// --- POS BILLING & THERMAL PRINTING ---
+
+export type ThermalPaperWidth = '58mm' | '80mm';
+
+export enum InvoiceStatus {
+  FINALIZED = 'FINALIZED',
+  VOIDED = 'VOIDED',
+  CREDIT_NOTE = 'CREDIT_NOTE',
+}
+
+export type InvoiceWorkflowMode = 'PAID_ONLY' | 'ALLOW_UNPAID_PROFORMA';
+
+export type PrinterConnectionType = 'BROWSER' | 'LOCAL_BRIDGE' | 'WEBUSB' | 'WEBBLUETOOTH';
+
+export type PrinterEncoding = 'UTF-8' | 'CP437' | 'CP1252' | 'PC850';
+
+export interface BillingSettings {
+  restaurantId: string;
+  paperWidth: ThermalPaperWidth;
+  logoDataUrl?: string;
+  legalName: string;
+  address: string;
+  phone: string;
+  email?: string;
+  gstin?: string;
+  taxLabel: string;
+  taxRate: number;
+  splitGst: boolean;
+  taxInclusive: boolean;
+  serviceChargeRate: number;
+  invoicePrefix: string;
+  invoiceWorkflowMode: InvoiceWorkflowMode;
+  footerMessage: string;
+  showLogo: boolean;
+  showGstin: boolean;
+  showOrderRefs: boolean;
+  showTaxBreakdown: boolean;
+  showPaymentDetails: boolean;
+  compactMode: boolean;
+  autoPrintOnPayment: boolean;
+  updatedAt: string;
+}
+
+export interface PrinterConfig {
+  restaurantId: string;
+  printerName: string;
+  connectionType: PrinterConnectionType;
+  bridgeUrl?: string;
+  paperWidth: ThermalPaperWidth;
+  encoding: PrinterEncoding;
+  printDensity: number; // 1–15
+  autoPrint: boolean;
+  cutPaper: boolean;
+  openCashDrawer: boolean;
+  copies: number;
+  updatedAt: string;
+}
+
+export interface InvoiceLineItem {
+  menuItemId?: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+  orderNumber?: string;
+}
+
+export interface InvoiceSnapshot {
+  legalName: string;
+  displayName: string;
+  address: string;
+  phone: string;
+  email?: string;
+  gstin?: string;
+  logoDataUrl?: string;
+  footerMessage: string;
+  paperWidth: ThermalPaperWidth;
+  taxLabel: string;
+  splitGst: boolean;
+  showLogo: boolean;
+  showGstin: boolean;
+  showOrderRefs: boolean;
+  showTaxBreakdown: boolean;
+  showPaymentDetails: boolean;
+  compactMode: boolean;
+  currencySymbol: string;
+}
+
+export interface Invoice {
+  id: string;
+  restaurantId: string;
+  invoiceNumber: string;
+  sequenceNumber: number;
+  fiscalYear: string;
+  status: InvoiceStatus;
+  isProforma: boolean;
+  isTableSessionBill: boolean;
+  tableId: string;
+  tableNumber: number;
+  tableLabel: string;
+  orderIds: string[];
+  orderNumbers: string[];
+  items: InvoiceLineItem[];
+  subtotal: number;
+  discountAmount: number;
+  discountLabel?: string;
+  taxableAmount: number;
+  serviceCharge: number;
+  cgst: number;
+  sgst: number;
+  taxTotal: number;
+  taxRate: number;
+  taxInclusive: boolean;
+  roundingAdjustment: number;
+  grandTotal: number;
+  paymentMethod?: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  paymentReference?: string;
+  paidAt?: string;
+  snapshot: InvoiceSnapshot;
+  printCount: number;
+  lastPrintedAt?: string;
+  lastPrintedBy?: string;
+  creditNoteForInvoiceId?: string;
+  creditNoteInvoiceNumber?: string;
+  voidReason?: string;
+  voidedAt?: string;
+  voidedBy?: string;
+  idempotencyKey?: string;
+  issuedBy: string;
+  issuedAt: string;
+  updatedAt: string;
+}
+
+export interface TableBillPreview {
+  table: DiningTable;
+  orders: Order[];
+  items: InvoiceLineItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxableAmount: number;
+  serviceCharge: number;
+  cgst: number;
+  sgst: number;
+  taxTotal: number;
+  taxRate: number;
+  taxInclusive: boolean;
+  roundingAdjustment: number;
+  grandTotal: number;
+  allPaid: boolean;
+  eligibleOrderIds: string[];
+  alreadyInvoicedOrderIds: string[];
+}
+
+export interface BillingSummary {
+  dailyInvoicedSales: number;
+  dailyTaxCollected: number;
+  dailyCreditNotes: number;
+  finalizedCount: number;
+  voidedCount: number;
+  proformaCount: number;
+  unpaidBillsCount: number;
+  unpaidBillsTotal: number;
+}
+

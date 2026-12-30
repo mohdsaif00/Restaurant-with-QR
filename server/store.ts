@@ -2,9 +2,14 @@ import {
   ALLOWED_ORDER_TRANSITIONS,
   type AnalyticsSummary,
   type AuditLogEntry,
+  type BillingSettings,
+  type BillingSummary,
   type CustomerRecord,
   type DiningTable,
   type FeedbackEntry,
+  type Invoice,
+  type InvoiceLineItem,
+  InvoiceStatus,
   type MenuCategory,
   type MenuItem,
   type Order,
@@ -14,28 +19,55 @@ import {
   type Payment,
   PaymentMethod,
   PaymentStatus,
+  type PrinterConfig,
   type PublicMenuPayload,
   type Restaurant,
   type StaffMember,
+  type TableBillPreview,
   TableStatus,
   TERMINAL_ORDER_STATUSES,
   UserRole,
 } from '../src/types/restaurant.ts';
-import { calculateOrderTotals, formatOrderNumber, fromMinorUnits, getBusinessDateKey, toMinorUnits } from '../src/lib/money.ts';
+import {
+  calculateInvoiceTotals,
+  calculateOrderTotals,
+  formatInvoiceNumber,
+  formatOrderNumber,
+  fromMinorUnits,
+  getBusinessDateKey,
+  getFiscalYearCode,
+  toMinorUnits,
+} from '../src/lib/money.ts';
 import { buildSeedDatabase, type SeedDatabase, type StaffAccount } from './seedData.ts';
 import { generateId, generateQrToken, hashPassword } from './security.ts';
 
 let db: SeedDatabase = buildSeedDatabase();
 // Per-restaurant daily sequence counters: `${restaurantId}:${YYYY-MM-DD}` -> last assigned integer
 const dailySequences = new Map<string, number>();
+// Per-restaurant fiscal-year sequential invoice counters: `${restaurantId}:${YYYY}` -> last assigned integer
+const invoiceSequences = new Map<string, number>();
 const idempotentOrders = new Map<string, Order>();
 const idempotentPayments = new Map<string, Payment>();
+const idempotentInvoices = new Map<string, Invoice>();
 
 function nextDailyOrderSequence(restaurantId: string, businessDate: string): number {
   const key = `${restaurantId}:${businessDate}`;
   const current = dailySequences.get(key) ?? 1000;
   const next = current + 1;
   dailySequences.set(key, next);
+  return next;
+}
+
+function nextInvoiceSequence(restaurantId: string, fiscalYear: string): number {
+  const key = `${restaurantId}:${fiscalYear}`;
+  let current = invoiceSequences.get(key);
+  if (current === undefined) {
+    current = db.invoices
+      .filter((inv) => inv.restaurantId === restaurantId && inv.fiscalYear === fiscalYear)
+      .reduce((max, inv) => Math.max(max, inv.sequenceNumber), 0);
+  }
+  const next = current + 1;
+  invoiceSequences.set(key, next);
   return next;
 }
 
@@ -46,8 +78,10 @@ function roundMoney(n: number): number {
 export function resetDemoDatabase(): void {
   db = buildSeedDatabase();
   dailySequences.clear();
+  invoiceSequences.clear();
   idempotentOrders.clear();
   idempotentPayments.clear();
+  idempotentInvoices.clear();
 }
 
 export function addAuditLog(
@@ -1159,3 +1193,693 @@ export function getAnalytics(restaurantId: string): AnalyticsSummary {
     paymentBreakdown: [...payStats.values()],
   };
 }
+
+// --- POS BILLING & THERMAL PRINTING ---
+
+export function getBillingSettings(restaurantId: string): BillingSettings {
+  const existing = db.billingSettings[restaurantId];
+  if (existing) return existing;
+  const rest = getRestaurantById(restaurantId);
+  const created: BillingSettings = {
+    restaurantId,
+    paperWidth: '80mm',
+    legalName: rest?.name || 'Restaurant',
+    address: rest?.address || rest?.location || '',
+    phone: rest?.phone || '',
+    email: rest?.email,
+    taxLabel: 'GST',
+    taxRate: rest?.taxRate ?? 5,
+    splitGst: true,
+    taxInclusive: false,
+    serviceChargeRate: 0,
+    invoicePrefix: 'INV',
+    invoiceWorkflowMode: 'PAID_ONLY',
+    footerMessage: 'Thank you for dining with us!',
+    showLogo: true,
+    showGstin: true,
+    showOrderRefs: true,
+    showTaxBreakdown: true,
+    showPaymentDetails: true,
+    compactMode: false,
+    autoPrintOnPayment: false,
+    updatedAt: new Date().toISOString(),
+  };
+  db.billingSettings[restaurantId] = created;
+  return created;
+}
+
+export function updateBillingSettings(
+  restaurantId: string,
+  updates: Omit<BillingSettings, 'restaurantId' | 'updatedAt'>,
+  actorName: string,
+  actorRole: string
+): BillingSettings {
+  const current = getBillingSettings(restaurantId);
+  const next: BillingSettings = {
+    ...current,
+    ...updates,
+    restaurantId,
+    updatedAt: new Date().toISOString(),
+  };
+  db.billingSettings[restaurantId] = next;
+  // Keep restaurant base taxRate synced with billing configuration
+  const rest = getRestaurantById(restaurantId);
+  if (rest) rest.taxRate = next.taxRate;
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    'Billing Settings Updated',
+    `Paper: ${next.paperWidth}, Prefix: ${next.invoicePrefix}, Tax: ${next.taxRate}% (${next.taxLabel}), Workflow: ${next.invoiceWorkflowMode}.`
+  );
+  return next;
+}
+
+export function getPrinterConfig(restaurantId: string): PrinterConfig {
+  const existing = db.printerConfigs[restaurantId];
+  if (existing) return existing;
+  const created: PrinterConfig = {
+    restaurantId,
+    printerName: 'Default Thermal Printer',
+    connectionType: 'BROWSER',
+    bridgeUrl: 'http://127.0.0.1:9100/print',
+    paperWidth: getBillingSettings(restaurantId).paperWidth,
+    encoding: 'UTF-8',
+    printDensity: 8,
+    autoPrint: false,
+    cutPaper: true,
+    openCashDrawer: false,
+    copies: 1,
+    updatedAt: new Date().toISOString(),
+  };
+  db.printerConfigs[restaurantId] = created;
+  return created;
+}
+
+export function updatePrinterConfig(
+  restaurantId: string,
+  updates: Omit<PrinterConfig, 'restaurantId' | 'updatedAt'>,
+  actorName: string,
+  actorRole: string
+): PrinterConfig {
+  const next: PrinterConfig = {
+    ...getPrinterConfig(restaurantId),
+    ...updates,
+    restaurantId,
+    updatedAt: new Date().toISOString(),
+  };
+  db.printerConfigs[restaurantId] = next;
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    'Printer Config Updated',
+    `${next.printerName} (${next.connectionType}, ${next.paperWidth}, ${next.encoding}).`
+  );
+  return next;
+}
+
+function getActiveInvoicedOrderIds(restaurantId: string): Set<string> {
+  const covered = new Set<string>();
+  for (const inv of db.invoices) {
+    if (
+      inv.restaurantId === restaurantId &&
+      inv.status === InvoiceStatus.FINALIZED &&
+      !inv.isProforma
+    ) {
+      for (const oid of inv.orderIds) covered.add(oid);
+    }
+  }
+  return covered;
+}
+
+function flattenOrdersToInvoiceLines(orders: Order[]): InvoiceLineItem[] {
+  const lines: InvoiceLineItem[] = [];
+  for (const ord of orders) {
+    for (const item of ord.items) {
+      lines.push({
+        menuItemId: item.menuItemId,
+        name: item.name,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        lineTotal: roundMoney(item.unitPrice * item.quantity),
+        orderNumber: ord.orderNumber,
+      });
+    }
+  }
+  return lines;
+}
+
+export function getTableBillPreview(
+  restaurantId: string,
+  tableId: string,
+  discountOpts?: { discountAmount?: number; discountPercent?: number }
+): TableBillPreview {
+  const table = db.tables.find((t) => t.id === tableId && t.restaurantId === restaurantId);
+  if (!table) throw new Error('Table not found.');
+
+  const settings = getBillingSettings(restaurantId);
+  const invoicedSet = getActiveInvoicedOrderIds(restaurantId);
+
+  const sessionOrders = db.orders
+    .filter(
+      (o) =>
+        o.restaurantId === restaurantId &&
+        o.tableId === table.id &&
+        !o.archived &&
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.REJECTED
+    )
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  // Un-invoiced orders for the active session (preventing duplicate charging!)
+  const eligibleOrders = sessionOrders.filter((o) => !invoicedSet.has(o.id));
+  const alreadyInvoicedOrderIds = sessionOrders
+    .filter((o) => invoicedSet.has(o.id))
+    .map((o) => o.id);
+
+  const items = flattenOrdersToInvoiceLines(eligibleOrders);
+  const totals = calculateInvoiceTotals(items, {
+    taxRatePercent: settings.taxRate,
+    discountAmount: discountOpts?.discountAmount,
+    discountPercent: discountOpts?.discountPercent,
+    serviceChargeRate: settings.serviceChargeRate,
+    taxInclusive: settings.taxInclusive,
+    splitGst: settings.splitGst,
+  });
+
+  return {
+    table,
+    orders: eligibleOrders,
+    items,
+    subtotal: totals.subtotal,
+    discountAmount: totals.discountAmount,
+    taxableAmount: totals.taxableAmount,
+    serviceCharge: totals.serviceCharge,
+    cgst: totals.cgst,
+    sgst: totals.sgst,
+    taxTotal: totals.taxTotal,
+    taxRate: settings.taxRate,
+    taxInclusive: settings.taxInclusive,
+    roundingAdjustment: totals.roundingAdjustment,
+    grandTotal: totals.grandTotal,
+    allPaid:
+      eligibleOrders.length > 0 &&
+      eligibleOrders.every((o) => o.paymentStatus === PaymentStatus.PAID),
+    eligibleOrderIds: eligibleOrders.map((o) => o.id),
+    alreadyInvoicedOrderIds,
+  };
+}
+
+/**
+ * Confirms payment for all un-invoiced eligible orders in a table session.
+ * Intentionally separated from invoice generation.
+ */
+export function confirmTableSessionPayment(
+  restaurantId: string,
+  tableId: string,
+  input: {
+    method: PaymentMethod;
+    reference?: string;
+    confirmReceived: boolean;
+    discountAmount?: number;
+    discountPercent?: number;
+    discountLabel?: string;
+    idempotencyKey?: string;
+  },
+  actorName: string,
+  actorRole: UserRole
+): { table: DiningTable; orders: Order[]; payments: Payment[]; paymentStatus: PaymentStatus; duplicate: boolean } {
+  const preview = getTableBillPreview(restaurantId, tableId, {
+    discountAmount: input.discountAmount,
+    discountPercent: input.discountPercent,
+  });
+  if (preview.orders.length === 0) {
+    throw new Error('No un-invoiced active orders found for this table.');
+  }
+
+  // Respect UPI safety rule: unconfirmed UPI remains PENDING
+  const isConfirmedPaid =
+    !(input.method === PaymentMethod.UPI && !input.confirmReceived);
+  const nextStatus = isConfirmedPaid ? PaymentStatus.PAID : PaymentStatus.PENDING;
+
+  const baseKey = input.idempotencyKey || `tblpay_${tableId}_${preview.eligibleOrderIds.join('_')}`;
+  if (idempotentPayments.has(baseKey)) {
+    const prior = idempotentPayments.get(baseKey)!;
+    return {
+      table: preview.table,
+      orders: preview.orders,
+      payments: [prior],
+      paymentStatus: nextStatus,
+      duplicate: true,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const refCode =
+    input.reference?.trim() ||
+    `${input.method}-${Math.floor(100000 + Math.random() * 899999)}`;
+
+  const createdPayments: Payment[] = [];
+  for (const ord of preview.orders) {
+    ord.paymentMethod = input.method;
+    ord.paymentStatus = nextStatus;
+    ord.paymentReference = refCode;
+    ord.updatedAt = nowIso;
+    ord.history.push({
+      status: ord.status,
+      changedBy: `${actorName} (Table Payment: ${nextStatus} via ${input.method})`,
+      at: nowIso,
+    });
+
+    if (isConfirmedPaid) {
+      const ordKey = `${baseKey}_${ord.id}`;
+      const existing = idempotentPayments.get(ordKey);
+      if (existing) {
+        createdPayments.push(existing);
+      } else {
+        const pay: Payment = {
+          id: generateId('pay'),
+          restaurantId,
+          orderId: ord.id,
+          orderNumber: ord.orderNumber,
+          tableNumber: ord.tableNumber,
+          method: input.method,
+          amount: ord.total,
+          status: 'CAPTURED',
+          idempotencyKey: ordKey,
+          reference: refCode,
+          createdAt: nowIso,
+        };
+        db.payments.unshift(pay);
+        idempotentPayments.set(ordKey, pay);
+        createdPayments.push(pay);
+      }
+    }
+  }
+
+  if (createdPayments[0]) {
+    idempotentPayments.set(baseKey, createdPayments[0]);
+  }
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    'Table Payment Confirmed',
+    `${preview.table.label}: ${preview.orders.map((o) => o.orderNumber).join(', ')} set to ${nextStatus} via ${input.method} (${refCode}).`
+  );
+
+  return {
+    table: preview.table,
+    orders: preview.orders,
+    payments: createdPayments,
+    paymentStatus: nextStatus,
+    duplicate: false,
+  };
+}
+
+export function generateInvoiceAuthoritative(
+  restaurantId: string,
+  input: {
+    orderIds?: string[];
+    tableId?: string;
+    discountAmount?: number;
+    discountPercent?: number;
+    discountLabel?: string;
+    allowProforma?: boolean;
+    idempotencyKey?: string;
+  },
+  actorName: string,
+  actorRole: UserRole
+): { invoice: Invoice; duplicate: boolean } {
+  if (input.idempotencyKey) {
+    const cacheKey = `${restaurantId}:${input.idempotencyKey}`;
+    const prior = idempotentInvoices.get(cacheKey);
+    if (prior) return { invoice: prior, duplicate: true };
+  }
+
+  const restaurant = getRestaurantById(restaurantId);
+  if (!restaurant) throw new Error('Restaurant not found.');
+
+  const settings = getBillingSettings(restaurantId);
+  const invoicedSet = getActiveInvoicedOrderIds(restaurantId);
+
+  let targetOrders: Order[] = [];
+  let isTableSessionBill = false;
+
+  if (input.tableId) {
+    isTableSessionBill = true;
+    const table = db.tables.find((t) => t.id === input.tableId && t.restaurantId === restaurantId);
+    if (!table) throw new Error('Table not found.');
+    targetOrders = db.orders
+      .filter(
+        (o) =>
+          o.restaurantId === restaurantId &&
+          o.tableId === table.id &&
+          !o.archived &&
+          o.status !== OrderStatus.CANCELLED &&
+          o.status !== OrderStatus.REJECTED &&
+          !invoicedSet.has(o.id)
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    if (targetOrders.length === 0) {
+      throw new Error('All orders for this table are already invoiced or none are active.');
+    }
+  } else if (input.orderIds && input.orderIds.length > 0) {
+    const uniqueIds = [...new Set(input.orderIds)];
+    for (const id of uniqueIds) {
+      const ord = db.orders.find((o) => o.id === id && o.restaurantId === restaurantId);
+      if (!ord) throw new Error('One or more orders were not found for this restaurant.');
+      if (ord.status === OrderStatus.CANCELLED || ord.status === OrderStatus.REJECTED) {
+        throw new Error(`Cannot invoice ${ord.status.toLowerCase()} order ${ord.orderNumber}.`);
+      }
+      if (invoicedSet.has(ord.id)) {
+        throw new Error(`Order ${ord.orderNumber} already has a finalized tax invoice.`);
+      }
+      targetOrders.push(ord);
+    }
+    const uniqueTables = new Set(targetOrders.map((o) => o.tableId));
+    if (uniqueTables.size > 1) {
+      throw new Error('Combined invoices must belong to the same table.');
+    }
+    isTableSessionBill = targetOrders.length > 1;
+  }
+
+  if (targetOrders.length === 0) {
+    throw new Error('No eligible orders selected for invoicing.');
+  }
+
+  const allPaid = targetOrders.every((o) => o.paymentStatus === PaymentStatus.PAID);
+  const canIssueProforma = settings.invoiceWorkflowMode === 'ALLOW_UNPAID_PROFORMA';
+
+  if (!allPaid && !canIssueProforma) {
+    throw new Error(
+      'Payment must be confirmed before issuing a final tax invoice. Confirm payment first or enable Proforma bills in Billing Settings.'
+    );
+  }
+
+  const isProforma = !allPaid;
+  const items = flattenOrdersToInvoiceLines(targetOrders);
+  const totals = calculateInvoiceTotals(items, {
+    taxRatePercent: settings.taxRate,
+    discountAmount: input.discountAmount,
+    discountPercent: input.discountPercent,
+    serviceChargeRate: settings.serviceChargeRate,
+    taxInclusive: settings.taxInclusive,
+    splitGst: settings.splitGst,
+  });
+
+  // Allocate sequential invoice number ONLY after all validation passes
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const fiscalYear = getFiscalYearCode(now);
+  const sequenceNumber = nextInvoiceSequence(restaurantId, fiscalYear);
+  const invoiceNumber = formatInvoiceNumber(
+    restaurant.slug,
+    isProforma ? 'PRO' : settings.invoicePrefix,
+    sequenceNumber,
+    fiscalYear
+  );
+
+  const primaryTable = db.tables.find((t) => t.id === targetOrders[0].tableId);
+  const paymentMethod = targetOrders.find((o) => o.paymentMethod)?.paymentMethod;
+  const paymentRef = targetOrders.find((o) => o.paymentReference)?.paymentReference;
+
+  const invoice: Invoice = {
+    id: generateId('inv'),
+    restaurantId,
+    invoiceNumber,
+    sequenceNumber,
+    fiscalYear,
+    status: InvoiceStatus.FINALIZED,
+    isProforma,
+    isTableSessionBill,
+    tableId: targetOrders[0].tableId,
+    tableNumber: targetOrders[0].tableNumber,
+    tableLabel: primaryTable?.label || targetOrders[0].tableLabel,
+    orderIds: targetOrders.map((o) => o.id),
+    orderNumbers: targetOrders.map((o) => o.orderNumber),
+    items,
+    subtotal: totals.subtotal,
+    discountAmount: totals.discountAmount,
+    discountLabel: input.discountLabel?.trim() || (input.discountPercent ? `${input.discountPercent}% off` : undefined),
+    taxableAmount: totals.taxableAmount,
+    serviceCharge: totals.serviceCharge,
+    cgst: totals.cgst,
+    sgst: totals.sgst,
+    taxTotal: totals.taxTotal,
+    taxRate: settings.taxRate,
+    taxInclusive: settings.taxInclusive,
+    roundingAdjustment: totals.roundingAdjustment,
+    grandTotal: totals.grandTotal,
+    paymentMethod,
+    paymentStatus: allPaid ? PaymentStatus.PAID : targetOrders[0].paymentStatus,
+    paymentReference: paymentRef,
+    paidAt: allPaid ? nowIso : undefined,
+    snapshot: {
+      legalName: settings.legalName,
+      displayName: restaurant.name,
+      address: settings.address,
+      phone: settings.phone,
+      email: settings.email,
+      gstin: settings.gstin,
+      logoDataUrl: settings.logoDataUrl,
+      footerMessage: settings.footerMessage,
+      paperWidth: settings.paperWidth,
+      taxLabel: settings.taxLabel,
+      splitGst: settings.splitGst,
+      showLogo: settings.showLogo,
+      showGstin: settings.showGstin,
+      showOrderRefs: settings.showOrderRefs,
+      showTaxBreakdown: settings.showTaxBreakdown,
+      showPaymentDetails: settings.showPaymentDetails,
+      compactMode: settings.compactMode,
+      currencySymbol: restaurant.currencySymbol,
+    },
+    printCount: 0,
+    idempotencyKey: input.idempotencyKey,
+    issuedBy: actorName,
+    issuedAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  db.invoices.unshift(invoice);
+  if (input.idempotencyKey) {
+    idempotentInvoices.set(`${restaurantId}:${input.idempotencyKey}`, invoice);
+  }
+
+  // Close out settled table session cleanly after issuing a finalized paid invoice
+  if (!isProforma && allPaid && primaryTable) {
+    const remainingUninvoiced = db.orders.some(
+      (o) =>
+        o.restaurantId === restaurantId &&
+        o.tableId === primaryTable.id &&
+        !o.archived &&
+        o.status !== OrderStatus.CANCELLED &&
+        o.status !== OrderStatus.REJECTED &&
+        !targetOrders.some((t) => t.id === o.id) &&
+        !invoicedSet.has(o.id)
+    );
+    if (!remainingUninvoiced) {
+      primaryTable.status = TableStatus.AVAILABLE;
+      primaryTable.sessionId = undefined;
+      primaryTable.sessionStartedAt = undefined;
+    }
+  }
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    isProforma ? 'Proforma Bill Issued' : 'Invoice Issued',
+    `${invoice.invoiceNumber} issued for ${invoice.orderNumbers.join(', ')} (Table ${invoice.tableNumber}) — ₹${invoice.grandTotal}.`
+  );
+
+  return { invoice, duplicate: false };
+}
+
+export function queryInvoices(
+  restaurantId: string,
+  filters: {
+    search?: string;
+    date?: string;
+    paymentStatus?: string;
+    status?: string;
+  }
+): Invoice[] {
+  let list = db.invoices.filter((inv) => inv.restaurantId === restaurantId);
+  if (filters.status && filters.status !== 'ALL') {
+    list = list.filter((inv) => inv.status === filters.status);
+  }
+  if (filters.paymentStatus && filters.paymentStatus !== 'ALL') {
+    list = list.filter((inv) => inv.paymentStatus === filters.paymentStatus);
+  }
+  if (filters.date) {
+    list = list.filter((inv) => inv.issuedAt.slice(0, 10) === filters.date);
+  }
+  if (filters.search) {
+    const q = filters.search.trim().toLowerCase();
+    list = list.filter(
+      (inv) =>
+        inv.invoiceNumber.toLowerCase().includes(q) ||
+        inv.tableLabel.toLowerCase().includes(q) ||
+        String(inv.tableNumber).includes(q) ||
+        inv.orderNumbers.some((n) => n.toLowerCase().includes(q))
+    );
+  }
+  return list.sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
+}
+
+export function getInvoiceById(restaurantId: string, invoiceId: string): Invoice | undefined {
+  return db.invoices.find((inv) => inv.restaurantId === restaurantId && inv.id === invoiceId);
+}
+
+export function recordInvoicePrint(
+  restaurantId: string,
+  invoiceId: string,
+  actorName: string,
+  actorRole: string,
+  method = 'BROWSER'
+): { invoice: Invoice; isReprint: boolean } {
+  const invoice = getInvoiceById(restaurantId, invoiceId);
+  if (!invoice) throw new Error('Invoice not found.');
+  const isReprint = invoice.printCount > 0;
+  const nowIso = new Date().toISOString();
+  invoice.printCount += 1;
+  invoice.lastPrintedAt = nowIso;
+  invoice.lastPrintedBy = actorName;
+  invoice.updatedAt = nowIso;
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    isReprint ? 'Invoice Reprinted' : 'Invoice Printed',
+    `${invoice.invoiceNumber} print #${invoice.printCount} via ${method}.`
+  );
+  return { invoice, isReprint };
+}
+
+export function voidInvoiceControlled(
+  restaurantId: string,
+  invoiceId: string,
+  reason: string,
+  issueCreditNote: boolean,
+  actorName: string,
+  actorRole: UserRole
+): { invoice: Invoice; creditNote?: Invoice } {
+  const invoice = getInvoiceById(restaurantId, invoiceId);
+  if (!invoice) throw new Error('Invoice not found.');
+  if (invoice.status === InvoiceStatus.VOIDED) {
+    throw new Error('This invoice is already voided.');
+  }
+  if (invoice.status === InvoiceStatus.CREDIT_NOTE) {
+    throw new Error('Cannot void a credit note.');
+  }
+
+  const restaurant = getRestaurantById(restaurantId)!;
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  invoice.status = InvoiceStatus.VOIDED;
+  invoice.voidReason = reason;
+  invoice.voidedAt = nowIso;
+  invoice.voidedBy = actorName;
+  invoice.updatedAt = nowIso;
+
+  let creditNote: Invoice | undefined;
+  if (issueCreditNote && !invoice.isProforma) {
+    const fiscalYear = getFiscalYearCode(now);
+    const seq = nextInvoiceSequence(restaurantId, fiscalYear);
+    creditNote = {
+      ...invoice,
+      id: generateId('inv'),
+      invoiceNumber: formatInvoiceNumber(restaurant.slug, 'CN', seq, fiscalYear),
+      sequenceNumber: seq,
+      fiscalYear,
+      status: InvoiceStatus.CREDIT_NOTE,
+      isProforma: false,
+      subtotal: -Math.abs(invoice.subtotal),
+      discountAmount: -Math.abs(invoice.discountAmount),
+      taxableAmount: -Math.abs(invoice.taxableAmount),
+      serviceCharge: -Math.abs(invoice.serviceCharge),
+      cgst: -Math.abs(invoice.cgst),
+      sgst: -Math.abs(invoice.sgst),
+      taxTotal: -Math.abs(invoice.taxTotal),
+      grandTotal: -Math.abs(invoice.grandTotal),
+      paymentStatus: PaymentStatus.REFUNDED,
+      creditNoteForInvoiceId: invoice.id,
+      creditNoteInvoiceNumber: invoice.invoiceNumber,
+      voidReason: reason,
+      voidedAt: undefined,
+      voidedBy: undefined,
+      printCount: 0,
+      lastPrintedAt: undefined,
+      lastPrintedBy: undefined,
+      issuedBy: actorName,
+      issuedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    db.invoices.unshift(creditNote);
+    invoice.creditNoteInvoiceNumber = creditNote.invoiceNumber;
+  }
+
+  addAuditLog(
+    restaurantId,
+    actorName,
+    actorRole,
+    creditNote ? 'Invoice Voided & Credit Note Issued' : 'Invoice Voided',
+    `${invoice.invoiceNumber} voided (${reason})${creditNote ? ` — issued ${creditNote.invoiceNumber}` : ''}.`
+  );
+
+  return { invoice, creditNote };
+}
+
+export function getBillingSummary(restaurantId: string): BillingSummary {
+  const todayKey = getBusinessDateKey();
+  const invs = db.invoices.filter((i) => i.restaurantId === restaurantId);
+  const todayFinalized = invs.filter(
+    (i) =>
+      i.status === InvoiceStatus.FINALIZED &&
+      !i.isProforma &&
+      getBusinessDateKey(new Date(i.issuedAt)) === todayKey
+  );
+  const todayCredits = invs.filter(
+    (i) =>
+      i.status === InvoiceStatus.CREDIT_NOTE &&
+      getBusinessDateKey(new Date(i.issuedAt)) === todayKey
+  );
+
+  const invoicedOrderIds = getActiveInvoicedOrderIds(restaurantId);
+  const unpaidOrders = db.orders.filter(
+    (o) =>
+      o.restaurantId === restaurantId &&
+      !o.archived &&
+      o.status !== OrderStatus.CANCELLED &&
+      o.status !== OrderStatus.REJECTED &&
+      o.paymentStatus !== PaymentStatus.PAID &&
+      !invoicedOrderIds.has(o.id)
+  );
+
+  return {
+    dailyInvoicedSales: roundMoney(
+      todayFinalized.reduce((s, i) => s + i.grandTotal, 0) +
+        todayCredits.reduce((s, i) => s + i.grandTotal, 0)
+    ),
+    dailyTaxCollected: roundMoney(
+      todayFinalized.reduce((s, i) => s + i.taxTotal, 0) +
+        todayCredits.reduce((s, i) => s + i.taxTotal, 0)
+    ),
+    dailyCreditNotes: roundMoney(
+      Math.abs(todayCredits.reduce((s, i) => s + i.grandTotal, 0))
+    ),
+    finalizedCount: invs.filter((i) => i.status === InvoiceStatus.FINALIZED && !i.isProforma).length,
+    voidedCount: invs.filter((i) => i.status === InvoiceStatus.VOIDED).length,
+    proformaCount: invs.filter((i) => i.status === InvoiceStatus.FINALIZED && i.isProforma).length,
+    unpaidBillsCount: unpaidOrders.length,
+    unpaidBillsTotal: roundMoney(unpaidOrders.reduce((s, o) => s + o.total, 0)),
+  };
+}
+
