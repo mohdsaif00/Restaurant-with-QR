@@ -1,0 +1,5 @@
+
+User-agent: *
+Allow: /
+
+Sitemap: https://restaurant-co.vercel.app/sitemap.xml
